@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Apex Industrial Supply — Omnichannel ERP Soft-Reservation, Supply Lines, GHL v2 &amp; n8n</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Inline Hosted Card Checkout Modal -->
+  <div id="checkout-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.8rem;">
+        <div>
+          <div style="font-size:0.72rem;color:#38bdf8;font-weight:800;letter-spacing:0.05em;">APEX SUPPLY · CORPORATE CARD CHECKOUT</div>
+          <h2 id="chk-title" style="margin:0.15rem 0 0 0;font-size:1.15rem;">Confirm Delivery #DLV-10421</h2>
+        </div>
+        <button class="btn-xs" onclick="closeCheckoutModal()">✕ Close</button>
+      </div>
+      <div id="chk-summary" style="font-size:0.82rem;color:var(--text-muted);margin-bottom:0.9rem;"></div>
+      <div style="background:#0d141e;border:1px solid var(--border);border-radius:9px;padding:0.85rem;margin-bottom:0.95rem;">
+        <div style="font-size:0.74rem;color:var(--text-muted);margin-bottom:0.35rem;">Cardholder / Purchasing Officer</div>
+        <input id="chk-holder" class="text-input" value="Juan Ignacio Morales" style="margin-bottom:0.6rem;" />
+        <div style="font-size:0.74rem;color:var(--text-muted);margin-bottom:0.35rem;">Corporate Visa on File (Sandbox Test Card)</div>
+        <input class="text-input" value="4242 •••• •••• 4242   ·   Exp 12/29   ·   CVC 842" readonly style="font-family:monospace;color:#86efac;" />
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;">
+        <a id="chk-standalone-link" href="#" target="_blank" style="font-size:0.76rem;color:#7dd3fc;">Open standalone /checkout page ↗</a>
+        <button id="chk-submit-btn" class="btn-green" onclick="submitCardPayment()">💳 Authorize Payment &amp; Sync GHL + n8n</button>
+      </div>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="brand-block">
+      <div class="brand-crest">AX</div>
+      <div>
+        <div class="brand-title">Apex Industrial Supply · Omnichannel ERP &amp; CRM Concierge</div>
+        <div class="brand-sub">4-State Inventory Soft-Reservation × Supply Lines × GoHighLevel v2 × n8n Queue</div>
+      </div>
+    </div>
+
+    <div class="view-switcher" role="tablist">
+      <button id="tab-buyer" class="switch-btn active" onclick="switchView('buyer')">
+        🏗️ 1. Contractor Order Desk (ERP + AI)
+      </button>
+      <button id="tab-inbox" class="switch-btn" onclick="switchView('inbox')">
+        📧 2. Customer Email &amp; Card Checkout
+        <span id="email-badge" class="badge-counter hidden">0</span>
+      </button>
+      <button id="tab-ops" class="switch-btn" onclick="switchView('ops')">
+        🎛️ 3. Warehouse, GHL v2 &amp; n8n Cockpit
+        <span id="hitl-badge" class="badge-counter warn hidden">0</span>
+      </button>
+    </div>
+
+    <div class="status-cluster">
+      <span id="ghl-pill" class="pill preview">GHL API v2: Checking…</span>
+      <span id="n8n-pill" class="pill n8n">⚡ n8n Bus: Active</span>
+      <button id="btn-reset" class="btn-xs" onclick="resetAll()">↺ Reset Inventory + GHL</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ==================== VIEW 1: CONTRACTOR ORDER DESK & LIVE 4-BUCKET ERP ==================== -->
+    <section id="view-buyer">
+      <div class="buyer-grid">
+        <!-- Left: Live 4-State Warehouse & Inbound Supply-Line Ledger -->
+        <div>
+          <div class="panel">
+            <h2>
+              <span>📦 Live 4-State Warehouse Inventory &amp; Inbound Supply Lines</span>
+              <span class="pill live">Physical On-Hand Untouched on Soft-Reserve</span>
+            </h2>
+            <table class="erp-table">
+              <thead>
+                <tr>
+                  <th>SKU / Material</th>
+                  <th>Unit Price</th>
+                  <th style="text-align:center;">On-Hand</th>
+                  <th style="text-align:center;">Reserved (#DLV)</th>
+                  <th style="text-align:center;">Available</th>
+                  <th>Inbound Supply Line</th>
+                </tr>
+              </thead>
+              <tbody id="inventory-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="panel">
+            <h2>
+              <span>🚚 Active Scheduled Deliveries &amp; Reservations (`#DLV-XXXXX`)</span>
+              <small style="color:var(--text-muted);font-size:0.74rem;">Updates in &lt;50ms via SSE</small>
+            </h2>
+            <div id="buyer-deliveries-list"></div>
+          </div>
+        </div>
+
+        <!-- Right: Omnichannel Voice & Chat Order Concierge (Marcus AI) -->
+        <div class="panel">
+          <h2>
+            <span>🤖 Marcus — 24/7 Omnichannel Order &amp; Supply-Chain Desk</span>
+            <div style="display:flex;gap:0.35rem;align-items:center;">
+              <button id="btn-tts-toggle" class="btn-xs approve" onclick="toggleAutoTts()">🔊 Voice TTS: OFF</button>
+              <span id="ai-state-pill" class="pill live">🤖 AI Autonomous</span>
+            </div>
+          </h2>
+
+          <div class="identity-grid">
+            <input id="buyer-name" class="text-input" value="Juan Ignacio Morales" placeholder="Contractor Name" />
+            <input id="buyer-company" class="text-input" value="Morales Commercial Build LLC" placeholder="Company Name" />
+            <input id="buyer-email" class="text-input" value="juan@reynoldscontracting-demo.com" placeholder="Confirmation Email" />
+            <input id="buyer-phone" class="text-input" value="+17755550190" placeholder="Mobile / SMS" />
+          </div>
+
+          <button id="voice-btn" class="btn-voice" onclick="toggleVoiceCall()">
+            🎙️ Start Live Browser Voice Call with Marcus (Zero Phone Exposed · CA § 632)
+          </button>
+
+          <div id="voice-drawer" class="voice-drawer hidden">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.4rem;">
+              <strong id="voice-status">🔴 Connecting WebSocket voice desk…</strong>
+            </div>
+            <p id="voice-ca-notice" style="color:#7dd3fc;font-size:0.74rem;margin-bottom:0.4rem;"></p>
+            <div id="voice-log" style="max-height:110px;overflow-y:auto;font-size:0.76rem;margin-bottom:0.45rem;display:flex;flex-direction:column;gap:0.25rem;"></div>
+            <div style="display:flex;gap:0.4rem;">
+              <input id="voice-input" class="text-input" onkeydown="if(event.key==='Enter'){event.preventDefault();sendVoiceUtterance();}" placeholder="Speak/type on live voice call (e.g. Check stock on 50 cedar panels and 10 rooftop HVAC units)…" />
+              <button class="btn-primary" onclick="sendVoiceUtterance()">Say</button>
+            </div>
+          </div>
+
+          <div style="font-size:0.74rem;color:var(--text-muted);margin-bottom:0.35rem;">
+            Guided End-to-End Demo Story (1-click per step, or type freely below):
+          </div>
+          <div class="story-pills">
+            <button class="prompt-pill" onclick="runStoryStep(0)">
+              1️⃣ Multi-Item Stock Check (50 Cedar, 15 Breakers &amp; 10 HVAC Shortfall)
+            </button>
+            <button class="prompt-pill" onclick="runStoryStep(1)">
+              2️⃣ Soft-Reserve In-Stock Order (#DLV-10421 · Thu 9:30 AM + Email)
+            </button>
+            <button class="prompt-pill" onclick="runStoryStep(2)">
+              3️⃣ Delay &amp; Reserve 10 HVAC on Supply #SUP-8840 (Fri Dec 5 + Email)
+            </button>
+            <button class="prompt-pill" onclick="runStoryStep(3)">
+              4️⃣ Ask Unapproved 15% Discount (Escalates to Manager HITL)
+            </button>
+          </div>
+
+          <div id="chat-box" class="chat-box"></div>
+
+          <form style="display:flex;gap:0.45rem;" onsubmit="submitChat(event)">
+            <input id="chat-input" class="text-input" placeholder="Ask stock, schedule a delivery date/time, or delay against inbound supply…" required />
+            <button type="submit" class="btn-primary">Send</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: CUSTOMER EMAIL INBOX & CARD CHECKOUT ==================== -->
+    <section id="view-inbox" class="hidden">
+      <div class="panel">
+        <h2>
+          <span>📧 Customer Confirmation Inbox (`juan@reynoldscontracting-demo.com`)</span>
+          <span class="pill live">Instant HTML Order Summaries + Corporate Card Checkout Links</span>
+        </h2>
+        <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:0.9rem;">
+          Every scheduled delivery (`SOFT_RESERVED` or `INBOUND_RESERVED`) automatically dispatches an itemized HTML invoice &amp; card payment link to the buyer's email. Confirming by card locks warehouse dispatch and advances the GoHighLevel Opportunity + n8n ledger in real time.
+        </p>
+        <div id="emails-container" style="display:flex;flex-direction:column;gap:0.9rem;"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: WAREHOUSE, GHL v2 & n8n OPS COCKPIT ==================== -->
+    <section id="view-ops" class="hidden">
+      <div class="cockpit-split">
+        <div class="panel">
+          <h2>
+            <span>🚚 Warehouse Dispatch Dock (Physical `On-Hand` Deduction)</span>
+            <span class="pill preview">Soft-Reserve → Paid → Physical Dispatch</span>
+          </h2>
+          <p style="font-size:0.8rem;color:var(--text-muted);margin-bottom:0.75rem;">
+            Physical <code>On-Hand</code> stock (e.g. <code>500</code> Cedar Panels) remains untouched while reserved. Clicking <strong>Dispatch Truck</strong> deducts physical stock (<code>500 → 450</code>) and clears the reservation.
+          </p>
+          <div id="ops-deliveries-dock"></div>
+        </div>
+
+        <div class="panel">
+          <h2>
+            <span>🔗 Live Event Bus Inspector (`SQLite WAL` + `GoHighLevel v2` + `n8n Queue`)</span>
+          </h2>
+          <div id="sync-logs" class="log-list"></div>
+        </div>
+      </div>
+
+      <h2 style="font-size:1rem;margin-bottom:0.65rem;">
+        📋 Live GoHighLevel Pipeline (`Apex Industrial Supply — Omnichannel Fulfillment`) &amp; HITL Controls
+      </h2>
+      <div class="kanban-board">
+        <div class="kanban-col">
+          <h3><span>1. Inquiry &amp; Stock Check</span><span id="cnt-INQUIRY_STOCK_CHECK">0</span></h3>
+          <div id="col-INQUIRY_STOCK_CHECK"></div>
+        </div>
+        <div class="kanban-col">
+          <h3><span>2. Soft-Reserved (#DLV)</span><span id="cnt-SOFT_RESERVED_DELIVERY">0</span></h3>
+          <div id="col-SOFT_RESERVED_DELIVERY"></div>
+        </div>
+        <div class="kanban-col">
+          <h3><span>3. Inbound Supply / HITL</span><span id="cnt-INBOUND_SUPPLY_HOLD">0</span></h3>
+          <div id="col-INBOUND_SUPPLY_HOLD"></div>
+        </div>
+        <div class="kanban-col">
+          <h3><span>4. Card Paid &amp; Dispatched</span><span id="cnt-CARD_PAID_DISPATCHED">0</span></h3>
+          <div id="col-CARD_PAID_DISPATCHED"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>🎙️ Voice Call Transcripts &amp; Statutory Compliance Audit Log (`CA § 632`)</h2>
+        <div id="voice-audit-list" class="log-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
