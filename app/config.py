@@ -1,8 +1,23 @@
 from __future__ import annotations
 
+import os
+import ssl
 from typing import Literal
 
+import certifi
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def build_tls_context() -> ssl.SSLContext:
+    """Builds a TLS context combining Mozilla certifi root CAs + any host SSL_CERT_FILE CA."""
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    extra_ca = os.environ.get("SSL_CERT_FILE", "").strip()
+    if extra_ca and os.path.isfile(extra_ca):
+        try:
+            ctx.load_verify_locations(cafile=extra_ca)
+        except Exception:
+            pass
+    return ctx
 
 
 class Settings(BaseSettings):

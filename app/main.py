@@ -36,7 +36,7 @@ from app.adapters.voice import (
     run_vertex_sofia_voice_turn,
     synthesize_sofia_speech_mp3_b64,
 )
-from app.config import get_settings
+from app.config import build_tls_context, get_settings
 from app.db import (
     get_connection,
     init_db,
@@ -408,7 +408,7 @@ async def reset_demo_endpoint(seed_ghl: bool = True) -> dict[str, Any]:
                 base_url=cfg.GHL_BASE_URL.rstrip("/"),
                 headers=headers,
                 timeout=12.0,
-                transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"),
+                verify=build_tls_context(),
             ) as ghl_client:
                 if cfg.GHL_PIPELINE_ID.strip():
                     ro = await ghl_client.get(

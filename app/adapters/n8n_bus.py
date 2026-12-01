@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from app.config import Settings, get_settings
+from app.config import Settings, build_tls_context, get_settings
 from app.db import get_connection, new_id, utc_now_iso
 
 
@@ -52,7 +52,7 @@ async def dispatch_n8n_delivery_event(
     owns = http_client is None
     client = http_client or httpx.AsyncClient(
         timeout=10.0,
-        transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"),
+        verify=build_tls_context(),
     )
     status_code = 200
     exec_id = ""

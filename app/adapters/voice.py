@@ -16,7 +16,7 @@ except Exception:
     pass
 
 from app.adapters.crm import DualWriteGHLOrchestrator
-from app.config import Settings, get_settings
+from app.config import Settings, build_tls_context, get_settings
 from app.db import (
     get_connection,
     new_id,
@@ -99,7 +99,7 @@ async def synthesize_sofia_speech_mp3_b64(
         token = await asyncio.to_thread(_get_gcp_bearer_token)
         async with httpx.AsyncClient(
             timeout=10.0,
-            transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"),
+            verify=build_tls_context(),
         ) as client:
             for voice_name in voices:
                 resp = await client.post(
@@ -597,7 +597,11 @@ async def run_vertex_sofia_voice_turn(
         )
 
     async def _maybe_sync_ghl_voice_note() -> None:
-        if not executed_tools:
+        already_synced_by_tool = any(
+            t["name"] in ("place_or_reserve_customer_order", "escalate_commercial_override_hitl")
+            for t in executed_tools
+        )
+        if not already_synced_by_tool:
             ghl = DualWriteGHLOrchestrator(settings=cfg, db_path=db_path)
             await ghl.sync(
                 contact["id"],

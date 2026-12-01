@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from app.config import Settings, get_settings
+from app.config import Settings, build_tls_context, get_settings
 from app.db import get_connection, new_id, row_to_contact_dict, utc_now_iso
 from app.domain import HitlState, PipelineStage
 
@@ -174,7 +174,7 @@ class DualWriteGHLOrchestrator:
         owns = self._client is None
         client = self._client or httpx.AsyncClient(
             timeout=12.0,
-            transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"),
+            verify=build_tls_context(),
         )
         ghl_cid = str(contact.get("ghl_contact_id") or "")
         ghl_oid = str(contact.get("ghl_opportunity_id") or "")
