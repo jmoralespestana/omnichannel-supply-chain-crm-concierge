@@ -1,6 +1,6 @@
-# Omnichannel B2B Supply-Chain, 4-State ERP Soft-Reservation, Card Checkout & GoHighLevel v2 + n8n Concierge
+# Omnichannel B2B Supply-Chain, Bidirectional Voice AI, 4-State ERP & GoHighLevel v2 + n8n Concierge
 
-Production-grade full-stack reference system (**Apex Industrial Supply**) connecting **Omnichannel Voice & Chat Order Intake**, **4-Bucket ERP Warehouse Soft-Reservations (`#DLV-XXXXX`)**, **Inbound Factory Supply-Line Allocations (`#SUP-XXXX`)**, **Automated HTML Order Emails + Corporate Card Checkout**, **GoHighLevel (`GHL`) API v2**, and a **Queue-Mode `n8n` Event Bus**.
+Production-grade full-stack reference system (**Apex Industrial Supply**) connecting **Bidirectional Live Voice & Omnichannel Order Intake (`Sofia` — Vertex AI Gemini 2.5 Flash + Google Cloud `Journey-F` Neural TTS)**, **Strict B2B Purchasing Confidentiality**, **4-State ERP Soft-Reservations (`#DLV-XXXXX`)**, **Additional Supply Purchase Orders (`#PO-XXXXX`) with Manager HITL Approval**, **HTML Order Emails + Corporate Card Checkout**, **GoHighLevel (`GHL`) API v2**, and a **Queue-Mode `n8n` Event Bus**.
 
 ---
 
@@ -8,25 +8,25 @@ Production-grade full-stack reference system (**Apex Industrial Supply**) connec
 
 ```mermaid
 flowchart LR
-    subgraph Intake["Omnichannel Buyer & Voice Channels"]
+    subgraph Intake["Omnichannel Buyer & Bidirectional Voice"]
         CHAT["Web / SMS / Email Order Desk"]
         VOICE["Sofia Bidirectional Voice WS\n(Hands-Free Mic VAD + Journey-F Neural TTS + CA § 632)"]
     end
 
-    subgraph ERP["FastAPI 4-Bucket ERP & Checkout Core (:8095)"]
-        PARSER["Multi-SKU Order Parser\n& BIGINT Cent Pricing"]
-        LEDGER[("SQLite WAL 4-State Ledger\n• Physical On-Hand (e.g. 500)\n• Soft-Reserved (#DLV-XXXXX)\n• Available-to-Promise (450)\n• Inbound Supply (#SUP-XXXX)")]
-        MAIL["HTML Confirmation Outbox\n+ Hosted Card Checkout (/checkout/DLV)"]
-        HITL["Staff HITL & Dispatch Dock\n(Deducts On-Hand on Truck Dispatch)"]
+    subgraph ERP["FastAPI 3-Tier ERP & Confidentiality Boundary (:8095)"]
+        BOUNDARY["Sanitized Tool Inference\n(Zero Hardcoded Stock · Strips #SUP/#PO/Vendor from Caller)"]
+        LEDGER[("SQLite WAL Ledger\n• On-Hand (e.g. 500 SOLAR-PANEL)\n• Soft-Reserved (#DLV-XXXXX)\n• Scheduled Restock (#SUP-XXXX)\n• Supplemental PO (#PO-XXXXX)")]
+        HITL["Supply Ops Manager Cockpit\n• Approves #PO-XXXXX → Unlocks Card Link\n• Dispatches Truck → Deducts On-Hand"]
+        MAIL["Confidential HTML Outbox\n+ Hosted Card Checkout (/checkout/DLV)"]
     end
 
     subgraph Sync["Live External Orchestration"]
-        GHL["GoHighLevel Cloud API v2\nContacts · Notes · Tags · 4-Stage Pipeline"]
-        N8N["n8n v2 Queue-Mode Cluster\nPOST /webhook/apex-delivery-event\n(apexDeliveryLedger + Telegram Ops)"]
+        GHL["GoHighLevel Cloud API v2\nContacts · Internal Ops Notes · 4-Stage Pipeline"]
+        N8N["n8n v2 Queue-Mode Cluster\nPOST /webhook/apex-delivery-event\n(apexDeliveryLedger + Ops Alerts)"]
     end
 
-    CHAT & VOICE --> PARSER --> LEDGER
-    LEDGER --> MAIL --> HITL
+    CHAT & VOICE --> BOUNDARY --> LEDGER
+    LEDGER --> HITL --> MAIL
     LEDGER --> GHL
     LEDGER --> N8N
 ```
@@ -35,17 +35,17 @@ flowchart LR
 
 ## Core Engineering Highlights
 
-1. **True 4-Bucket Warehouse & Inbound Supply-Line State Machine (`app/services/fulfillment.py`)**
-   - **Soft-Reservation Without Premature Stock Deduction**: Scheduling a multi-item delivery (e.g., `50x CEDAR-6FT` + `15x BRKR-200A` under `#DLV-10421`) moves units into `Reserved` (`On-Hand: 500 | Reserved: 50 | Available: 450`). Physical `On-Hand` is **only** decremented (`500 → 450`) when warehouse staff clicks **`🚚 Dispatch Truck`**.
-   - **Automatic Inbound Supply-Line Shortfall Resolution (`#SUP-8840`)**: When a customer requests more units than floor availability (e.g., `10x 5-Ton Rooftop HVAC Units` when only `4` are on the floor), the agent inspects incoming factory shipments (`#SUP-8840` arriving `Fri, Dec 5 · 08:00 AM` with `+15` units) and offers **Consolidated Delayed Delivery** or **Split Shipment**, allocating the exact `6`-unit shortfall against `#SUP-8840`.
+1. **Zero Hardcoded Catalog in Prompts + Defense-in-Depth B2B Confidentiality (`app/db.py`, `app/adapters/voice.py`)**
+   - `SOFIA_VOICE_SYSTEM_POLICIES` contains **only** behavioral and confidentiality rules — zero hardcoded SKUs, prices, dates, or inventory counts. Everything is inferred dynamically at runtime via `evaluate_order_feasibility` and `place_or_reserve_customer_order`.
+   - `sanitize_inventory_for_customer_agent()` strips internal purchasing metadata (`#SUP-8840`, vendor names, incoming batch sizes, and total warehouse counts) before returning to the LLM or customer UI/emails, while preserving full `#SUP` and `#PO` traceability inside the Ops Cockpit, GoHighLevel internal notes, and `n8n`.
 
-2. **Automated HTML Order Emails & Corporate Card Checkout (`app/adapters/mailer.py`, `/checkout/{delivery_code}`)**
-   - Every scheduled delivery dispatches an itemized HTML confirmation email with an HMAC-signed **Corporate Card Checkout** link (`/checkout/DLV-XXXXX`).
-   - Authorizing card payment transitions the delivery to `PAID_CONFIRMED`, sends a paid receipt, advances the **GoHighLevel API v2 Opportunity** to `4. Card Paid & Dispatched`, and triggers the **n8n** fulfillment bus.
+2. **3-Tier ERP Soft-Reservation & Manager-Approved Additional Supply Orders (`app/services/fulfillment.py`)**
+   - **Tier 1 — Immediate In-Stock Soft-Reserve**: Ordering `50x SOLAR-PANEL` moves units into `Soft-Reserved` (`On-Hand: 500 | Reserved: 50 | Available: 450`) without prematurely deducting physical stock until warehouse staff clicks **`🚚 Dispatch Truck`**.
+   - **Tier 2 — Scheduled Restock Coverage**: Ordering `10x POWER-INVERTER` (`4` on floor) dynamically allocates the `6`-unit shortfall against Friday's scheduled restock without leaking internal `#SUP-8840` details to the caller.
+   - **Tier 3 — Excess Demand → Additional Supply Order (`#PO-5001`) Pending Manager Approval**: Ordering `22x POWER-INVERTER` exceeds even Friday's restock (`19` max). The engine holds the `19` units, creates **`#PO-5001` (`+3` units) in `PENDING_MANAGER_APPROVAL`**, and **locks corporate card payment** until the Manager clicks **`✅ Approve Additional Supply Order`** in the Cockpit — which automatically unlocks and emails the customer's card payment link.
 
 3. **Zero-Data-Loss Dual-Write to GoHighLevel API v2 + n8n Queue Cluster (`app/adapters/crm.py`, `app/adapters/n8n_bus.py`)**
    - Commits every state transition locally in `SQLite WAL` first, then upserts GoHighLevel Contacts, Notes, Tags, and Pipeline Opportunities (`Version: 2021-07-28`) alongside live webhook events to `n8n` (`Sync delivery reservation, inbound supply hold, and card payment`).
-   - Includes `POST /api/v1/webhooks/ghl/inbound` to automatically lock `HUMAN_TAKEN_OVER` and silence the AI whenever a human dispatcher replies from GoHighLevel.
 
 ---
 
@@ -57,10 +57,7 @@ uv run pytest -v
 ./scripts/start_local_demo.sh
 ```
 
-Open `http://localhost:8095/` to walk through:
-1. **View 1 — Contractor Order Desk**: Live 4-state inventory table + guided multi-item inquiry, `#DLV` soft-reservation, and `#SUP-8840` supply-line hold.
-2. **View 2 — Customer Email & Card Checkout**: Instant HTML order confirmation emails + 1-click corporate card authorization (`4242`).
-3. **View 3 — Warehouse, GHL v2 & n8n Cockpit**: Loading-dock truck dispatch (`500 → 450` physical deduction), live GoHighLevel Kanban, HITL takeover, and real-time sync inspector.
+Open `http://localhost:8095/` to test live microphone voice with Sofia, 3-tier supply allocation, Manager `#PO` approval, corporate card checkout (`4242`), and GoHighLevel + `n8n` Dual-Write.
 
 ---
 

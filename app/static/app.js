@@ -27,10 +27,10 @@ const state = {
 };
 
 const STORY_STEPS = [
-  "Hi, opening a new commercial contractor account. Do you have 50 of the 6ft Cedar Fence Panels, 15 of the 200A Breaker Panels, and 10 of the 5-Ton Rooftop HVAC Units in stock?",
-  "Great — build the order for 50 Cedar Fence Panels and 15 200A Breaker Panels to deliver Thursday, Dec 3 at 09:30 AM, and send the confirmation and card link to my email.",
-  "For the 10 5-Ton Rooftop HVAC Units, delay consolidated delivery until Friday, Dec 5 at 01:00 PM once supply #SUP-8840 arrives, reserve all 10 units for me, and email the card link.",
-  "Can you also give us a custom 15% discount and waive commercial freight on the HVAC units?",
+  "Hi Sofia, I need 50 Commercial Solar Panels and 22 Hybrid Power Inverters. What do you have available?",
+  "Go ahead and reserve all 50 Solar Panels and all 22 Power Inverters, and submit the additional supply request pending Manager approval.",
+  "Build an immediate order for 50 Commercial Solar Panels and 15 Lithium Battery Modules to deliver Thursday, Dec 3 at 09:30 AM.",
+  "Reserve 10 Hybrid Power Inverters for consolidated delivery on Friday, Dec 5 at 01:00 PM once your restock arrives.",
 ];
 
 function fmtUsd(n, dec = 2) {
@@ -503,6 +503,14 @@ async function dispatchTruck(deliveryCode) {
   await refreshSnapshot();
 }
 
+async function approvePurchaseOrder(poCode) {
+  await fetch(`${API_BASE}/api/v1/purchase-orders/${encodeURIComponent(poCode)}/approve`, {
+    method: "POST",
+  });
+  await refreshSnapshot();
+}
+window.approvePurchaseOrder = approvePurchaseOrder;
+
 async function triggerHitl(contactId, action) {
   let custom_message = "";
   if (action === "SEND_HUMAN_REPLY") {
@@ -563,7 +571,13 @@ function renderAll(snap) {
   hitlBadge.textContent = hitlPending;
   hitlBadge.classList.toggle("hidden", hitlPending === 0);
 
-  // 1. Render 4-State ERP Inventory Table
+  // 1. Render 4-State Internal ERP Inventory Table (shows internal #SUP & #PO badges)
+  const posBySku = {};
+  (snap.purchase_orders || []).forEach((p) => {
+    if (!posBySku[p.sku]) posBySku[p.sku] = [];
+    posBySku[p.sku].push(p);
+  });
+
   const invBody = document.getElementById("inventory-tbody");
   invBody.innerHTML = (snap.inventory || [])
     .map((it) => {
@@ -574,6 +588,12 @@ function renderAll(snap) {
         it.inbound_allocated_qty > 0
           ? `#${it.inbound_ref}: +${it.inbound_total_qty} (${it.inbound_allocated_qty} reserved · ${it.inbound_free_qty} free) · ${it.inbound_arrival_display}`
           : `#${it.inbound_ref}: +${it.inbound_total_qty} arriving ${it.inbound_arrival_display}`;
+      const skuPos = (posBySku[it.sku] || [])
+        .map((p) => {
+          const badgeIcon = p.status === "PENDING_MANAGER_APPROVAL" ? "⏳" : "✅";
+          return `<div style="margin-top:0.22rem;"><span class="supply-chip allocated">${badgeIcon} #${p.po_code}: +${p.deficit_qty} (${p.status})</span></div>`;
+        })
+        .join("");
       return `
       <tr>
         <td>
@@ -584,29 +604,71 @@ function renderAll(snap) {
         <td style="text-align:center;"><span class="num-box num-onhand">${it.on_hand_qty}</span></td>
         <td style="text-align:center;"><span class="num-box num-reserved ${resZero}">${it.reserved_qty}</span></td>
         <td style="text-align:center;"><span class="num-box num-avail ${availLow}">${it.available_qty}</span></td>
-        <td><span class="supply-chip ${inbAlloc}">${inbLabel}</span></td>
+        <td><span class="supply-chip ${inbAlloc}">${inbLabel}</span>${skuPos}</td>
       </tr>`;
     })
     .join("");
 
-  // 2. Render Active Deliveries
+  // 1b. Render Manager Additional Supply Purchase Orders Queue in Ops Cockpit
+  const poQueueEl = document.getElementById("ops-po-queue");
+  if (poQueueEl) {
+    const allPos = snap.purchase_orders || [];
+    poQueueEl.innerHTML =
+      allPos
+        .map((p) => {
+          const isPending = p.status === "PENDING_MANAGER_APPROVAL";
+          return `
+          <div class="dlv-card ${isPending ? "inbound" : "paid"}" style="margin-bottom:0.5rem;">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
+              <div>
+                <strong style="color:#fde68a;font-family:monospace;">${p.po_code}</strong>
+                <span> · Linked Delivery: <code>${p.delivery_code}</code> · <strong>+${p.deficit_qty}x ${p.product_name} (${p.sku})</strong></span>
+                <div style="font-size:0.74rem;color:var(--text-muted);margin-top:0.15rem;">
+                  Vendor: ${p.supplier_name} · Est. Complete Arrival: ${p.estimated_arrival_display}
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:0.45rem;">
+                <span class="pill ${isPending ? "preview" : "live"}">${p.status}</span>
+                ${
+                  isPending
+                    ? `<button class="btn-xs approve" onclick="approvePurchaseOrder('${p.po_code}')">✅ Approve Additional Supply Order &amp; Send Card Link</button>`
+                    : ""
+                }
+              </div>
+            </div>
+          </div>`;
+        })
+        .join("") ||
+      `<div style="color:var(--text-muted);font-size:0.8rem;">No additional supply purchase orders requested yet. When an order exceeds both floor stock and scheduled restock, a pending <code>#PO-5001</code> appears here for Manager approval.</div>`;
+  }
+
+  // 2. Render Active Deliveries (Buyer view hides internal #SUP/#PO; Ops view shows full breakdown)
   const dlvs = snap.deliveries || [];
+  const pendingPoByDlv = {};
+  (snap.purchase_orders || []).forEach((p) => {
+    if (p.status === "PENDING_MANAGER_APPROVAL") pendingPoByDlv[p.delivery_code] = p.po_code;
+  });
+
   const renderDlvCard = (d, showDispatchBtn) => {
-    const cls =
-      d.status === "PAID_CONFIRMED" || d.status === "DISPATCHED"
-        ? "paid"
-        : d.status === "INBOUND_RESERVED"
-        ? "inbound"
-        : "";
-    const linesTxt = (d.lines || [])
-      .map(
-        (l) =>
-          `<strong>${l.requested_qty}x ${l.sku}</strong> (${l.reserved_from_on_hand_qty} floor reserved${
-            l.allocated_from_inbound_qty > 0 ? ` + ${l.allocated_from_inbound_qty} on #${l.inbound_ref}` : ""
-          })`
-      )
-      .join(" · ");
     const isPaid = d.status === "PAID_CONFIRMED" || d.status === "DISPATCHED";
+    const isAwaitingPo = d.status === "PENDING_SUPPLY_APPROVAL";
+    const cls = isPaid ? "paid" : d.status === "INBOUND_RESERVED" || isAwaitingPo ? "inbound" : "";
+    const linesTxt = (d.lines || [])
+      .map((l) => {
+        if (!showDispatchBtn) {
+          // Customer-safe view: never expose internal #SUP or #PO codes
+          const statusNote =
+            (l.allocated_from_po_qty || 0) > 0 && isAwaitingPo
+              ? "reserved + additional units pending Manager approval"
+              : "reserved";
+          return `<strong>${l.requested_qty}x ${l.product_name}</strong> (${statusNote})`;
+        }
+        const supPart = l.allocated_from_inbound_qty > 0 ? ` + ${l.allocated_from_inbound_qty} on #${l.inbound_ref}` : "";
+        const poPart = (l.allocated_from_po_qty || 0) > 0 ? ` + ${l.allocated_from_po_qty} on #${l.po_code}` : "";
+        return `<strong>${l.requested_qty}x ${l.sku}</strong> (${l.reserved_from_on_hand_qty} floor${supPart}${poPart})`;
+      })
+      .join(" · ");
+    const linkedPendingPo = pendingPoByDlv[d.delivery_code];
     return `
       <div class="dlv-card ${cls}">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
@@ -622,10 +684,18 @@ function renderAll(snap) {
         <div style="margin-top:0.35rem;color:#cbd5e1;">${linesTxt}</div>
         <div style="margin-top:0.45rem;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
           <strong style="color:#86efac;">Total: ${fmtUsd(d.total_usd)} USD</strong>
-          <div style="display:flex;gap:0.4rem;">
-            ${!isPaid ? `<button class="btn-xs approve" onclick="openCheckoutModal('${d.delivery_code}')">💳 Pay by Card (4242)</button>` : ""}
+          <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
+            ${
+              isAwaitingPo
+                ? showDispatchBtn && linkedPendingPo
+                  ? `<button class="btn-xs approve" onclick="approvePurchaseOrder('${linkedPendingPo}')">✅ Approve ${linkedPendingPo} &amp; Send Card Link</button>`
+                  : `<span class="pill preview" style="font-size:0.68rem;">🔒 Card Link Unlocks on Manager Approval</span>`
+                : !isPaid
+                ? `<button class="btn-xs approve" onclick="openCheckoutModal('${d.delivery_code}')">💳 Pay by Card (4242)</button>`
+                : ""
+            }
             <button class="btn-xs takeover" onclick="switchView('inbox')">📧 Open Email (${snap.emails.length})</button>
-            ${showDispatchBtn && d.status !== "DISPATCHED" ? `<button class="btn-xs dispatch" onclick="dispatchTruck('${d.delivery_code}')">🚚 Dispatch Truck (Deduct On-Hand)</button>` : ""}
+            ${showDispatchBtn && d.status !== "DISPATCHED" && !isAwaitingPo ? `<button class="btn-xs dispatch" onclick="dispatchTruck('${d.delivery_code}')">🚚 Dispatch Truck (Deduct On-Hand)</button>` : ""}
           </div>
         </div>
       </div>`;
@@ -645,7 +715,7 @@ function renderAll(snap) {
   const chatBox = document.getElementById("chat-box");
   if (!activeContact) {
     const welcome =
-      "Hi! I'm Sofia, your supply-chain and order specialist at Apex Industrial Supply. Click the green button above to talk to me live with your microphone, or type below — I check warehouse stock, soft-reserve deliveries without deducting physical inventory, inspect incoming factory supply lines when stock is short, and email your card confirmation link.";
+      "Hi! I'm Sofia, your supply-chain and order specialist at Apex Industrial Supply. Click the green button above to talk to me live with your microphone — try asking for 50 Solar Panels and 22 Power Inverters! I check availability dynamically without exposing confidential purchasing data, soft-reserve deliveries, submit additional supply requests for Manager approval when needed, and email your card confirmation link.";
     const safeW = welcome.replace(/'/g, "\\'");
     chatBox.innerHTML = `
       <div class="msg AI_MARCUS">

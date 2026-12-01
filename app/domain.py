@@ -13,6 +13,7 @@ HitlState = Literal["AI_AUTONOMOUS", "PENDING_HITL", "HUMAN_TAKEN_OVER"]
 DeliveryStatus = Literal[
     "SOFT_RESERVED",
     "INBOUND_RESERVED",
+    "PENDING_SUPPLY_APPROVAL",
     "PAID_CONFIRMED",
     "DISPATCHED",
 ]
@@ -38,6 +39,7 @@ class SeedInventorySKU:
     inbound_total_qty: int
     inbound_arrival_date: str
     inbound_arrival_display: str
+    supplemental_arrival_display: str
     supplier_name: str
     keywords: tuple[str, ...]
 
@@ -45,76 +47,83 @@ class SeedInventorySKU:
         return asdict(self)
 
 
+# Voice-optimized B2B Commercial Solar & Electrical Supply Catalog:
+# Crisp cognate names with zero embedded numbers so live STT never collides specs with quantities.
 SEED_CATALOG: tuple[SeedInventorySKU, ...] = (
     SeedInventorySKU(
-        sku="CEDAR-6FT",
-        name="6ft Western Red Cedar Fence Panel",
-        category="Structural Lumber",
+        sku="SOLAR-PANEL",
+        name="Commercial Solar Panel",
+        category="Solar Generation",
         unit="panel",
-        unit_price_cents=6_850,  # $68.50
+        unit_price_cents=24_000,  # $240.00
         initial_on_hand_qty=500,
         inbound_ref="SUP-9102",
         inbound_total_qty=200,
         inbound_arrival_date="2026-12-10",
-        inbound_arrival_display="Thu, Dec 10 · 08:00 AM",
-        supplier_name="Pacific Timber Mill",
-        keywords=("cedar", "fence", "panel", "panels", "cedar-6ft"),
+        inbound_arrival_display="Thursday, December 10",
+        supplemental_arrival_display="Tuesday, December 15",
+        supplier_name="SunPower Industrial Manufacturing",
+        keywords=("solar", "solar panel", "solar panels", "panel", "panels", "photovoltaic", "solar-panel"),
     ),
     SeedInventorySKU(
-        sku="BRKR-200A",
-        name="200A Commercial Main Breaker Panel",
-        category="Electrical Distribution",
-        unit="panel",
-        unit_price_cents=28_500,  # $285.00
+        sku="POWER-INVERTER",
+        name="Hybrid Power Inverter",
+        category="Power Conversion",
+        unit="unit",
+        unit_price_cents=145_000,  # $1,450.00
+        initial_on_hand_qty=4,  # 4 on floor + 15 incoming on Fri Dec 5 (= 19 max before supplemental Manager PO)
+        inbound_ref="SUP-8840",
+        inbound_total_qty=15,
+        inbound_arrival_date="2026-12-05",
+        inbound_arrival_display="Friday, December 5",
+        supplemental_arrival_display="Wednesday, December 10",
+        supplier_name="Schneider Electric Factory",
+        keywords=("inverter", "inverters", "power inverter", "power inverters", "hybrid inverter", "power-inverter"),
+    ),
+    SeedInventorySKU(
+        sku="BATTERY-PACK",
+        name="Lithium Battery Module",
+        category="Energy Storage",
+        unit="module",
+        unit_price_cents=89_000,  # $890.00
         initial_on_hand_qty=120,
         inbound_ref="SUP-9105",
         inbound_total_qty=60,
         inbound_arrival_date="2026-12-09",
-        inbound_arrival_display="Wed, Dec 9 · 09:00 AM",
-        supplier_name="Eaton Electrical West",
-        keywords=("breaker", "breakers", "200a", "electrical panel", "brkr-200a"),
+        inbound_arrival_display="Wednesday, December 9",
+        supplemental_arrival_display="Monday, December 14",
+        supplier_name="LG Commercial Energy",
+        keywords=("battery", "batteries", "battery module", "battery modules", "battery pack", "lithium", "battery-pack"),
     ),
     SeedInventorySKU(
-        sku="PEX-COIL-300",
-        name="300ft 3/4-in PEX-A Supply Pipe Coil",
-        category="Commercial Plumbing",
-        unit="coil",
-        unit_price_cents=14_200,  # $142.00
+        sku="COPPER-CABLE",
+        name="Armored Copper Cable Spool",
+        category="Electrical Distribution",
+        unit="spool",
+        unit_price_cents=18_500,  # $185.00
         initial_on_hand_qty=200,
         inbound_ref="SUP-9108",
         inbound_total_qty=100,
         inbound_arrival_date="2026-12-11",
-        inbound_arrival_display="Fri, Dec 11 · 07:30 AM",
-        supplier_name="Uponor North America",
-        keywords=("pex", "coil", "coils", "plumbing", "pipe", "pex-coil-300"),
+        inbound_arrival_display="Friday, December 11",
+        supplemental_arrival_display="Wednesday, December 16",
+        supplier_name="Southwire Commercial",
+        keywords=("copper", "cable", "cables", "spool", "spools", "copper cable", "copper-cable"),
     ),
     SeedInventorySKU(
-        sku="HVAC-RTU-5T",
-        name="5-Ton Commercial Rooftop HVAC Unit",
-        category="Mechanical & HVAC",
-        unit="unit",
-        unit_price_cents=485_000,  # $4,850.00
-        initial_on_hand_qty=4,  # Low on-hand to trigger live Inbound Supply-Line check!
-        inbound_ref="SUP-8840",
-        inbound_total_qty=15,
-        inbound_arrival_date="2026-12-05",
-        inbound_arrival_display="Fri, Dec 5 · 08:00 AM",
-        supplier_name="Carrier Commercial Factory",
-        keywords=("hvac", "rooftop", "rtu", "5-ton", "5 ton", "air conditioning", "hvac-rtu-5t"),
-    ),
-    SeedInventorySKU(
-        sku="THERM-PRO",
-        name="Smart BACnet Commercial Thermostat",
-        category="Controls & Automation",
-        unit="unit",
-        unit_price_cents=19_500,  # $195.00
+        sku="SMART-METER",
+        name="Digital Smart Energy Meter",
+        category="Telemetry & Controls",
+        unit="meter",
+        unit_price_cents=21_000,  # $210.00
         initial_on_hand_qty=80,
         inbound_ref="SUP-9112",
         inbound_total_qty=50,
         inbound_arrival_date="2026-12-08",
-        inbound_arrival_display="Tue, Dec 8 · 10:00 AM",
-        supplier_name="Honeywell Building Tech",
-        keywords=("thermostat", "thermostats", "bacnet", "therm-pro"),
+        inbound_arrival_display="Tuesday, December 8",
+        supplemental_arrival_display="Friday, December 11",
+        supplier_name="Siemens Grid Telemetry",
+        keywords=("meter", "meters", "smart meter", "smart meters", "energy meter", "smart-meter"),
     ),
 )
 
@@ -122,13 +131,13 @@ CATALOG_BY_SKU: dict[str, SeedInventorySKU] = {item.sku: item for item in SEED_C
 
 
 def compute_order_totals_cents(
-    lines: list[dict[str, Any]], has_heavy_hvac: bool = False
+    lines: list[dict[str, Any]], has_heavy_freight: bool = False
 ) -> dict[str, int]:
     """Deterministic integer-cent (BIGINT) invoice calculator — zero LLM math."""
     subtotal_cents = sum(
         int(line["unit_price_cents"]) * int(line["requested_qty"]) for line in lines
     )
-    freight_cents = 35_000 if has_heavy_hvac else (19_500 if subtotal_cents > 0 else 0)
+    freight_cents = 35_000 if has_heavy_freight else (19_500 if subtotal_cents > 0 else 0)
     tax_cents = (subtotal_cents * TAX_RATE_BPS + 5_000) // 10_000
     total_cents = subtotal_cents + freight_cents + tax_cents
     return {

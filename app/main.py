@@ -49,6 +49,7 @@ from app.db import (
 from app.domain import CA_TWO_PARTY_NOTICE_EN
 from app.events import broadcaster
 from app.services.fulfillment import (
+    approve_additional_purchase_order,
     confirm_card_payment,
     dispatch_delivery_truck,
     fmt_usd,
@@ -185,6 +186,7 @@ def hosted_card_checkout_page(delivery_code: str) -> HTMLResponse:
     cnt = data["contact"]
     lines = data["lines"]
     is_paid = dlv["status"] in ("PAID_CONFIRMED", "DISPATCHED")
+    is_locked_po = dlv["status"] == "PENDING_SUPPLY_APPROVAL"
     rows = "".join(
         f"<tr><td style='padding:8px;border-bottom:1px solid #263241;font-family:monospace;color:#7dd3fc;'>{l['sku']}</td>"
         f"<td style='padding:8px;border-bottom:1px solid #263241;'>{l['product_name']}</td>"
@@ -192,6 +194,18 @@ def hosted_card_checkout_page(delivery_code: str) -> HTMLResponse:
         f"<td style='padding:8px;border-bottom:1px solid #263241;text-align:right;font-weight:700;'>{fmt_usd(l['line_total_cents'])}</td></tr>"
         for l in lines
     )
+    if is_paid:
+        pay_area_html = "<div style='padding:14px;background:rgba(34,197,94,0.16);border:1px solid #22c55e;border-radius:9px;color:#bbf7d0;font-weight:700;'>✅ Payment Confirmed — Synced live to GoHighLevel API v2 &amp; n8n Queue Cluster.</div>"
+    elif is_locked_po:
+        pay_area_html = "<div style='padding:14px;background:rgba(245,158,11,0.15);border:1px solid #f59e0b;border-radius:9px;color:#fde68a;font-weight:700;'>🔒 Card Checkout Held Pending Manager Supply Approval — Payment unlocks automatically once Supply Management approves the additional units.</div>"
+    else:
+        pay_area_html = f"""
+        <label style="font-size:12px;color:#94a3b8;">Cardholder Name</label>
+        <input id="ch-name" value="{cnt['full_name']}" />
+        <label style="font-size:12px;color:#94a3b8;">Corporate Card (Demo Pre-Filled)</label>
+        <input id="ch-card" value="4242 •••• •••• 4242   |   12/29   |   CVC 842" readonly />
+        <button id="pay-btn" onclick="payNow()">💳 Authorize {fmt_usd(dlv['total_cents'])} USD &amp; Lock Warehouse Dispatch</button>
+        """
     html = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Checkout {dlv['delivery_code']} · Apex Supply</title>
     <style>
       body {{ background:#0b1119; color:#f1f5f9; font-family:system-ui,-apple-system,sans-serif; display:flex; justify-content:center; padding:40px 16px; margin:0; }}
@@ -213,15 +227,7 @@ def hosted_card_checkout_page(delivery_code: str) -> HTMLResponse:
         <div style="color:#94a3b8;">Subtotal: {fmt_usd(dlv['subtotal_cents'])} · Freight: {fmt_usd(dlv['freight_cents'])} · Tax: {fmt_usd(dlv['tax_cents'])}</div>
         <div style="font-size:20px;font-weight:800;color:#86efac;margin-top:4px;">Total Due: {fmt_usd(dlv['total_cents'])} USD</div>
       </div>
-      <div id="pay-area">
-        {"<div style='padding:14px;background:rgba(34,197,94,0.16);border:1px solid #22c55e;border-radius:9px;color:#bbf7d0;font-weight:700;'>✅ Payment Confirmed — Synced live to GoHighLevel API v2 & n8n Queue Cluster.</div>" if is_paid else f'''
-        <label style="font-size:12px;color:#94a3b8;">Cardholder Name</label>
-        <input id="ch-name" value="{cnt['full_name']}" />
-        <label style="font-size:12px;color:#94a3b8;">Corporate Card (Demo Pre-Filled)</label>
-        <input id="ch-card" value="4242 •••• •••• 4242   |   12/29   |   CVC 842" readonly />
-        <button id="pay-btn" onclick="payNow()">💳 Authorize {fmt_usd(dlv['total_cents'])} USD &amp; Lock Warehouse Dispatch</button>
-        '''}
-      </div>
+      <div id="pay-area">{pay_area_html}</div>
       <div style="margin-top:14px;text-align:center;"><a href="/" style="color:#38bdf8;font-size:13px;">← Return to Apex Industrial Supply Cockpit</a></div>
     </div>
     <script>
@@ -247,6 +253,15 @@ async def pay_delivery_endpoint(delivery_code: str, payload: CardPayRequest) -> 
             cardholder_name=payload.cardholder_name,
         )
     except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=409 if "awaiting Manager" in msg else 404, detail=msg) from exc
+
+
+@app.post("/api/v1/purchase-orders/{po_code}/approve")
+async def approve_po_endpoint(po_code: str) -> dict[str, Any]:
+    try:
+        return await approve_additional_purchase_order(po_code=po_code)
+    except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
@@ -255,7 +270,8 @@ async def dispatch_delivery_endpoint(delivery_code: str) -> dict[str, Any]:
     try:
         return await dispatch_delivery_truck(delivery_code=delivery_code)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        raise HTTPException(status_code=409 if "Cannot dispatch" in msg else 404, detail=msg) from exc
 
 
 @app.post("/api/v1/hitl/action")
@@ -335,6 +351,10 @@ def cockpit_snapshot_endpoint() -> dict[str, Any]:
             {**dict(r), "meta": json.loads(r["meta_json"] or "{}")}
             for r in conn.execute("SELECT * FROM messages ORDER BY created_at ASC LIMIT 200").fetchall()
         ]
+        purchase_orders = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM purchase_orders ORDER BY created_at DESC LIMIT 30").fetchall()
+        ]
         hitl_requests = [
             dict(r)
             for r in conn.execute("SELECT * FROM hitl_requests ORDER BY created_at DESC LIMIT 30").fetchall()
@@ -363,6 +383,7 @@ def cockpit_snapshot_endpoint() -> dict[str, Any]:
         "inventory": inventory,
         "contacts": contacts,
         "deliveries": deliveries,
+        "purchase_orders": purchase_orders,
         "emails": emails,
         "messages": messages,
         "hitl_requests": hitl_requests,
@@ -427,6 +448,7 @@ async def reset_demo_endpoint(seed_ghl: bool = True) -> dict[str, Any]:
     with get_connection() as conn:
         conn.executescript(
             """
+            DELETE FROM purchase_orders;
             DELETE FROM delivery_lines;
             DELETE FROM deliveries;
             DELETE FROM emails_outbox;
@@ -436,6 +458,7 @@ async def reset_demo_endpoint(seed_ghl: bool = True) -> dict[str, Any]:
             DELETE FROM sync_events;
             DELETE FROM contacts;
             UPDATE delivery_seq SET next_num = 10421 WHERE id = 1;
+            UPDATE po_seq SET next_num = 5001 WHERE id = 1;
             """
         )
         seed_inventory_table(conn)
@@ -443,28 +466,28 @@ async def reset_demo_endpoint(seed_ghl: bool = True) -> dict[str, Any]:
 
     seeded = 0
     if seed_ghl:
-        # Seed 1 baseline commercial inquiry in GHL so Kanban starts clean while leaving 100% of inventory unreserved (500/120/200/4/80)!
+        # Seed 1 baseline commercial inquiry in GHL so Kanban starts clean while leaving 100% of inventory unreserved!
         c = get_or_create_contact(
-            full_name="Sierra Mechanical Contractors",
-            company_name="Sierra Mechanical Inc.",
+            full_name="Sierra Solar & Electric",
+            company_name="Sierra Solar Contractors Inc.",
             phone="+17755550144",
-            email="dispatch@sierramechanical-demo.com",
+            email="dispatch@sierrasolar-demo.com",
             channel_origin="VOICE_DESK",
         )
         record_message(
             contact_id=c["id"],
             sender_role="BUYER",
             channel="VOICE_DESK",
-            body="Checking commercial trade pricing on PEX-A plumbing coils for next week's Tahoe rough-in.",
+            body="Checking commercial trade pricing on 25 Armored Copper Cable Spools for next week's Tahoe solar array.",
         )
         record_message(
             contact_id=c["id"],
             sender_role="AI_MARCUS",
             channel="VOICE_DESK",
-            body="We have 200 coils of PEX-COIL-300 on the floor today at $142.00/coil. Ready whenever you want to lock a delivery window.",
+            body="All 25 Armored Copper Cable Spools are ready for immediate dispatch at $185.00 per spool. Let me know your preferred delivery window whenever you're ready.",
         )
         ghl = DualWriteGHLOrchestrator(settings=cfg)
-        await ghl.sync(c["id"], note_body="[DEMO BASELINE ACCOUNT] Stock check on PEX-COIL-300 (200 on hand).")
+        await ghl.sync(c["id"], note_body="[DEMO BASELINE ACCOUNT] Stock check on 25x COPPER-CABLE.")
         seeded = 1
 
     broadcaster.emit("demo_reset", {"seeded": seeded})
@@ -484,7 +507,7 @@ async def voice_websocket_endpoint(websocket: WebSocket) -> None:
 
     greeting = (
         f"{CA_TWO_PARTY_NOTICE_EN} Tell me which materials and quantities you need, "
-        "and I will check live warehouse stock and incoming supply lines right away."
+        "and I will check availability and delivery windows for your order right away."
     )
     greeting_mp3 = await synthesize_sofia_speech_mp3_b64(greeting)
     transcript_lines = [f"Sofia (t=0s CA §632): {greeting}"]

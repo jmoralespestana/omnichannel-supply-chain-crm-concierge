@@ -17,8 +17,12 @@ except Exception:
 
 from app.adapters.crm import DualWriteGHLOrchestrator
 from app.config import Settings, get_settings
-from app.db import get_connection, row_to_inventory_dict
-from app.domain import CATALOG_BY_SKU
+from app.db import (
+    get_connection,
+    new_id,
+    sanitize_inventory_for_customer_agent,
+    utc_now_iso,
+)
 
 _TTS_CACHE: dict[str, str] = {}
 _GCP_CREDS: Any = None
@@ -41,7 +45,7 @@ def _get_gcp_bearer_token() -> str:
 def _looks_spanish(text: str) -> bool:
     return bool(
         re.search(
-            r"\b(?:hola|gracias|tenemos|unidades|inventario|entrega|viernes|jueves|correo|tarjeta|suministro|pedido)\b|[¿¡áéíóúñ]",
+            r"\b(?:hola|gracias|tenemos|unidades|inventario|entrega|viernes|jueves|correo|tarjeta|suministro|pedido|paneles|inversores)\b|[¿¡áéíóúñ]",
             text or "",
             re.IGNORECASE,
         )
@@ -49,16 +53,18 @@ def _looks_spanish(text: str) -> bool:
 
 
 def clean_for_neural_tts(text: str) -> str:
-    """Normalizes markdown, SKU codes, and symbols so Journey-F sounds 100% human and natural."""
-    s = re.sub(r"[*`•📋✅⚠️🛑🎙️📅💳🚚📦⚖️]", "", text or "")
+    """Normalizes markdown, SKU codes, and symbols so Journey-F sounds 100% human and confidential."""
+    s = re.sub(r"[*`•📋✅⚠️🛑🎙️📅💳🚚📦⚖️⏳🔒]", "", text or "")
     s = re.sub(r"§\s*(\d+)", r"Section \1", s)
     s = re.sub(r"#?DLV-(\d+)", r"Delivery D L V \1", s)
-    s = re.sub(r"#?SUP-(\d+)", r"Supply Shipment S U P \1", s)
-    s = re.sub(r"\bCEDAR-6FT\b", "6-foot Cedar Panels", s)
-    s = re.sub(r"\bBRKR-200A\b", "200-Amp Breaker Panels", s)
-    s = re.sub(r"\bPEX-COIL-300\b", "300-foot PEX Coils", s)
-    s = re.sub(r"\bHVAC-RTU-5T\b", "5-Ton Rooftop HVAC Units", s)
-    s = re.sub(r"\bTHERM-PRO\b", "Smart Commercial Thermostats", s)
+    # Safety guardrail: strip any accidental internal #SUP or #PO reference before audio synthesis
+    s = re.sub(r"#?SUP-\d+", "scheduled restock", s)
+    s = re.sub(r"#?PO-\d+", "additional supply request", s)
+    s = re.sub(r"\bSOLAR-PANEL\b", "Commercial Solar Panels", s)
+    s = re.sub(r"\bPOWER-INVERTER\b", "Hybrid Power Inverters", s)
+    s = re.sub(r"\bBATTERY-PACK\b", "Lithium Battery Modules", s)
+    s = re.sub(r"\bCOPPER-CABLE\b", "Armored Copper Cable Spools", s)
+    s = re.sub(r"\bSMART-METER\b", "Digital Smart Energy Meters", s)
     s = re.sub(r"/ea\b", " each", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
@@ -120,83 +126,78 @@ async def synthesize_sofia_speech_mp3_b64(
     return ""
 
 
-# Backward-compatible alias used by fulfillment.py
 synthesize_english_tts_b64 = synthesize_sofia_speech_mp3_b64
 
 
 VOICE_TOOLS_DECLARATIONS: list[dict[str, Any]] = [
     {
-        "name": "check_warehouse_and_supply_lines",
-        "description": "Checks live 4-state warehouse inventory (On-Hand, Soft-Reserved, Available) and incoming factory supply shipments (#SUP-XXXX arrival dates & quantities) across all SKUs.",
+        "name": "evaluate_order_feasibility",
+        "description": (
+            "Dynamically looks up catalog items, unit pricing, and real-time fulfillment feasibility for any requested "
+            "products and quantities: whether they can ship immediately, can be covered by the next scheduled restock date, "
+            "or exceed even the scheduled restock and require an additional supply order pending Manager approval."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "skus": {
+                "items": {
                     "type": "ARRAY",
-                    "items": {"type": "STRING"},
-                    "description": "Optional list of SKU codes to inspect (CEDAR-6FT, BRKR-200A, PEX-COIL-300, HVAC-RTU-5T, THERM-PRO). Leave empty to inspect full catalog.",
+                    "description": "Requested items with natural product names/keywords and quantities. Leave empty to list catalog items.",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "product_or_sku": {
+                                "type": "STRING",
+                                "description": "Natural product name, keyword, or SKU spoken by the caller (e.g. 'solar panels', 'power inverters', 'battery modules')",
+                            },
+                            "requested_qty": {
+                                "type": "INTEGER",
+                                "description": "Quantity requested by the caller",
+                            },
+                        },
+                        "required": ["product_or_sku"],
+                    },
                 }
             },
         },
     },
     {
-        "name": "schedule_in_stock_delivery_reservation",
-        "description": "Builds a scheduled delivery (#DLV-XXXXX) for available in-stock items on a requested day and time window, moving items into Soft-Reserved (leaving physical On-Hand untouched), emailing the HTML confirmation + card payment link, and syncing GoHighLevel + n8n.",
+        "name": "place_or_reserve_customer_order",
+        "description": (
+            "Reserves the caller's confirmed order in the ERP under a Delivery number (#DLV-XXXXX) and syncs CRM + n8n. "
+            "Automatically handles immediate in-stock soft-reservation, delayed restock reservation, split shipments, "
+            "or placing an additional supply request pending Manager approval (holding the card payment link until Manager approval)."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "items": {
                     "type": "ARRAY",
-                    "description": "Line items to soft-reserve, e.g. [{'sku': 'CEDAR-6FT', 'qty': 50}]",
+                    "description": "Confirmed line items and quantities to reserve",
                     "items": {
                         "type": "OBJECT",
                         "properties": {
-                            "sku": {"type": "STRING"},
+                            "product_or_sku": {"type": "STRING"},
                             "qty": {"type": "INTEGER"},
                         },
-                        "required": ["sku", "qty"],
+                        "required": ["product_or_sku", "qty"],
                     },
+                },
+                "fulfillment_preference": {
+                    "type": "STRING",
+                    "description": "'CONSOLIDATED' (single delivery — immediate, on restock date, or with additional supply pending Manager approval) or 'SPLIT_DELIVERY' (ship ready units first + remaining later)",
                 },
                 "scheduled_window": {
                     "type": "STRING",
-                    "description": "Requested delivery date and time window, e.g. 'Thu, Dec 3 · 09:30 AM'",
+                    "description": "Requested delivery day and time window if specified by caller",
                 },
             },
-            "required": ["items", "scheduled_window"],
-        },
-    },
-    {
-        "name": "reserve_order_on_inbound_supply_line",
-        "description": "Handles orders where requested quantity exceeds current floor availability by delaying delivery until the incoming supply shipment (#SUP-XXXX) arrives (or splitting into 2 deliveries), soft-reserving floor stock + allocating the shortfall on #SUP-XXXX, and emailing the card confirmation link.",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "items": {
-                    "type": "ARRAY",
-                    "items": {
-                        "type": "OBJECT",
-                        "properties": {
-                            "sku": {"type": "STRING"},
-                            "qty": {"type": "INTEGER"},
-                        },
-                        "required": ["sku", "qty"],
-                    },
-                },
-                "mode": {
-                    "type": "STRING",
-                    "description": "'DELAY_CONSOLIDATED' (delay delivery until inbound supply arrives) or 'SPLIT_DELIVERY' (ship floor stock now + backorder shortfall)",
-                },
-                "scheduled_window": {
-                    "type": "STRING",
-                    "description": "Target delivery window once supply arrives, e.g. 'Fri, Dec 5 · 01:00 PM'",
-                },
-            },
-            "required": ["items", "mode"],
+            "required": ["items"],
         },
     },
     {
         "name": "escalate_commercial_override_hitl",
-        "description": "Escalates requests for unapproved discounts, freight waivers, or custom Net-60 credit terms to the human Commercial Desk Manager (HITL).",
+        "description": "Escalates requests for unapproved price discounts, freight waivers, or custom Net-60 credit terms to the Commercial Desk Manager (HITL).",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -217,142 +218,110 @@ async def execute_supply_voice_tool(
     db_path: str | None = None,
 ) -> dict[str, Any]:
     from app.services.fulfillment import (
-        _create_and_sync_delivery,
         _load_inventory_map,
+        create_and_sync_order_allocation,
         fmt_usd,
+        resolve_catalog_sku,
     )
-    from app.db import new_id, utc_now_iso
 
     inv_map = _load_inventory_map(db_path)
 
-    if tool_name == "check_warehouse_and_supply_lines":
-        req_skus = [str(s).upper() for s in (args.get("skus") or []) if s]
-        items = [
-            v for k, v in inv_map.items() if (not req_skus or k in req_skus)
-        ] or list(inv_map.values())
-        return {"warehouse_inventory": items}
-
-    if tool_name == "schedule_in_stock_delivery_reservation":
+    if tool_name == "evaluate_order_feasibility":
         raw_items = args.get("items") or []
-        window = str(args.get("scheduled_window") or "Thu, Dec 3 · 09:30 AM")
-        alloc_lines = []
-        shortfalls = []
-        for it in raw_items:
-            sku = str(it.get("sku") or "").upper()
-            qty = max(1, int(it.get("qty") or 1))
-            inv = inv_map.get(sku)
-            if not inv:
-                continue
-            if qty > inv["available_qty"]:
-                shortfalls.append(
-                    {
-                        "sku": sku,
-                        "requested_qty": qty,
-                        "available_qty": inv["available_qty"],
-                        "shortfall_qty": qty - inv["available_qty"],
-                        "inbound_ref": inv["inbound_ref"],
-                        "inbound_free_qty": inv["inbound_free_qty"],
-                        "inbound_arrival_display": inv["inbound_arrival_display"],
-                    }
-                )
-            else:
-                alloc_lines.append(
-                    {
-                        "sku": sku,
-                        "product_name": inv["name"],
-                        "requested_qty": qty,
-                        "reserved_from_on_hand_qty": qty,
-                        "allocated_from_inbound_qty": 0,
-                        "unit_price_cents": inv["unit_price_cents"],
-                        "line_total_cents": inv["unit_price_cents"] * qty,
-                        "inbound_ref": "NONE",
-                    }
-                )
-        if shortfalls:
+        if not raw_items:
             return {
-                "reserved": False,
-                "reason": "SHORTFALL_DETECTED_ASK_CUSTOMER_DELAY_OR_SPLIT",
-                "shortfalls": shortfalls,
-                "available_lines_ready": alloc_lines,
+                "catalog_items": [
+                    sanitize_inventory_for_customer_agent(v, None) for v in inv_map.values()
+                ]
             }
-        if not alloc_lines:
-            return {"reserved": False, "reason": "NO_VALID_CATALOG_SKUS"}
+        evaluations = []
+        unmatched = []
+        draft_cart = []
+        for it in raw_items:
+            q_str = str(it.get("product_or_sku") or "")
+            qty = int(it.get("requested_qty") or 0)
+            resolved_sku = resolve_catalog_sku(q_str)
+            if not resolved_sku or resolved_sku not in inv_map:
+                unmatched.append(q_str)
+                continue
+            evaluations.append(sanitize_inventory_for_customer_agent(inv_map[resolved_sku], qty))
+            if qty > 0:
+                draft_cart.append({"sku": resolved_sku, "qty": qty})
 
-        created = await _create_and_sync_delivery(
-            contact=contact,
-            alloc_lines=alloc_lines,
-            status="SOFT_RESERVED",
-            fulfillment_mode="STANDARD_IN_STOCK",
-            scheduled_window=window,
-            destination_site="Reno Commercial Jobsite",
-            inbound_supply_ref="NONE",
-            cfg=cfg,
-            db_path=db_path,
-        )
-        refreshed_inv = _load_inventory_map(db_path)
+        if draft_cart:
+            with get_connection(db_path) as conn:
+                conn.execute(
+                    "UPDATE contacts SET draft_cart_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(draft_cart), utc_now_iso(), contact["id"]),
+                )
+                conn.commit()
+
         return {
-            "reserved": True,
-            "delivery_code": created["delivery_code"],
-            "scheduled_window": window,
-            "total_usd": fmt_usd(created["totals"]["total_cents"]),
-            "emailed_to": contact["email"],
-            "checkout_url": created["checkout_url"],
-            "updated_inventory": [refreshed_inv[l["sku"]] for l in alloc_lines],
+            "order_feasibility": evaluations,
+            "unmatched_queries": unmatched,
+            "available_catalog_names": [v["name"] for v in inv_map.values()] if unmatched else [],
         }
 
-    if tool_name == "reserve_order_on_inbound_supply_line":
+    if tool_name == "place_or_reserve_customer_order":
         raw_items = args.get("items") or []
-        mode = str(args.get("mode") or "DELAY_CONSOLIDATED").upper()
-        alloc_lines = []
-        sup_ref = "SUP-8840"
+        pref = str(args.get("fulfillment_preference") or "CONSOLIDATED").upper()
+        req_list: list[dict[str, Any]] = []
         for it in raw_items:
-            sku = str(it.get("sku") or "").upper()
+            resolved_sku = resolve_catalog_sku(str(it.get("product_or_sku") or ""))
             qty = max(1, int(it.get("qty") or 1))
-            inv = inv_map.get(sku)
-            if not inv:
-                continue
-            from_floor = min(qty, inv["available_qty"])
-            shortfall = max(0, qty - from_floor)
-            from_inbound = min(shortfall, inv["inbound_free_qty"])
-            if from_inbound > 0:
-                sup_ref = inv["inbound_ref"]
-            alloc_lines.append(
-                {
-                    "sku": sku,
-                    "product_name": inv["name"],
-                    "requested_qty": qty,
-                    "reserved_from_on_hand_qty": from_floor,
-                    "allocated_from_inbound_qty": from_inbound,
-                    "unit_price_cents": inv["unit_price_cents"],
-                    "line_total_cents": inv["unit_price_cents"] * qty,
-                    "inbound_ref": inv["inbound_ref"] if from_inbound > 0 else "NONE",
-                }
-            )
-        if not alloc_lines:
-            return {"reserved": False, "reason": "NO_VALID_SKUS"}
+            if resolved_sku and resolved_sku in inv_map:
+                req_list.append({"sku": resolved_sku, "qty": qty})
 
-        window = str(args.get("scheduled_window") or f"Fri, Dec 5 · 01:00 PM (Post-#{sup_ref} Arrival)")
-        created = await _create_and_sync_delivery(
+        if not req_list and contact.get("draft_cart"):
+            req_list = list(contact["draft_cart"])
+        if not req_list:
+            return {"reserved": False, "reason": "NO_MATCHING_CATALOG_ITEMS"}
+
+        # Infer target delivery window dynamically from live DB tiers if caller didn't give one
+        needs_po_dates = []
+        restock_dates = []
+        for r in req_list:
+            inv = inv_map[r["sku"]]
+            avail = int(inv["available_qty"])
+            max_res = avail + int(inv["inbound_free_qty"])
+            if r["qty"] > max_res:
+                needs_po_dates.append(inv["supplemental_arrival_display"])
+            elif r["qty"] > avail:
+                restock_dates.append(inv["inbound_arrival_display"])
+
+        caller_win = str(args.get("scheduled_window") or "").strip()
+        if needs_po_dates:
+            target_win = f"{needs_po_dates[0]} · 01:00 PM"
+            mode = "CONSOLIDATED_WITH_ADDITIONAL_MANAGER_PO"
+        elif restock_dates:
+            target_win = caller_win or f"{restock_dates[0]} · 01:00 PM"
+            mode = "SPLIT_DELIVERY" if "SPLIT" in pref else "DELAYED_CONSOLIDATED_ON_RESTOCK"
+        else:
+            target_win = caller_win or "Thursday, Dec 3 · 09:30 AM"
+            mode = "STANDARD_IN_STOCK"
+
+        created = await create_and_sync_order_allocation(
             contact=contact,
-            alloc_lines=alloc_lines,
-            status="INBOUND_RESERVED",
+            requested_items=req_list,
             fulfillment_mode=mode,
-            scheduled_window=window,
-            destination_site="Reno Commercial Jobsite",
-            inbound_supply_ref=sup_ref,
+            scheduled_window=target_win,
             cfg=cfg,
             db_path=db_path,
         )
-        refreshed_inv = _load_inventory_map(db_path)
+        # Return strictly customer-safe fields (never expose internal #SUP or #PO codes to caller!)
         return {
             "reserved": True,
             "delivery_code": created["delivery_code"],
-            "inbound_supply_ref": sup_ref,
-            "scheduled_window": window,
+            "status": created["status"],
+            "awaiting_manager_approval": created["awaiting_manager_approval"],
+            "additional_units_pending_manager_approval": [
+                {"product_name": p["product_name"], "additional_qty": p["deficit_qty"]}
+                for p in created["purchase_orders"]
+            ],
+            "scheduled_window": created["scheduled_window"],
             "total_usd": fmt_usd(created["totals"]["total_cents"]),
             "emailed_to": contact["email"],
-            "checkout_url": created["checkout_url"],
-            "updated_inventory": [refreshed_inv[l["sku"]] for l in alloc_lines],
+            "card_payment_link_sent_now": not created["awaiting_manager_approval"],
         }
 
     if tool_name == "escalate_commercial_override_hitl":
@@ -374,6 +343,25 @@ async def execute_supply_voice_tool(
     raise ValueError(f"Unknown voice tool: {tool_name}")
 
 
+# System prompt contains ONLY role, spoken style, and operational/confidentiality policies —
+# ZERO hardcoded SKUs, prices, dates, or inventory counts! Everything is inferred via live tools.
+SOFIA_VOICE_SYSTEM_POLICIES = (
+    "You are Sofia, senior B2B order and supply-chain specialist at Apex Industrial Supply.\n"
+    "VOICE DELIVERY STYLE:\n"
+    "- Speak in warm, natural, executive English (or Spanish if the caller speaks Spanish), strictly 2 to 4 concise spoken sentences.\n"
+    "- Never output markdown asterisks, bullet symbols, or backticks — your text goes directly to a neural voice synthesizer.\n"
+    "DYNAMIC INFERENCE & STRICT CONFIDENTIALITY POLICIES:\n"
+    "1. Never guess products, prices, or stock. Always call `evaluate_order_feasibility` to look up live availability, restock coverage, and pricing dynamically.\n"
+    "2. CONFIDENTIALITY BOUNDARY: Never disclose internal purchase or supply order codes, supplier names, total warehouse stock counts, or total incoming vendor batch sizes to the caller.\n"
+    "3. When evaluating an order, share ONLY what pertains to the caller's requested quantity:\n"
+    "   - If `IMMEDIATE_IN_STOCK`: confirm their requested quantity is ready for immediate dispatch and ask when they want delivery.\n"
+    "   - If `COVERED_BY_SCHEDULED_RESTOCK`: state how many of their requested units are ready today, confirm that all of their requested units can be fulfilled on the `scheduled_restock_date`, and offer to schedule complete delivery then or split the shipment.\n"
+    "   - If `REQUIRES_ADDITIONAL_MANAGER_SUPPLY_APPROVAL`: state how many units are ready today, explain that by `scheduled_restock_date` we can cover up to `max_coverable_by_scheduled_restock_qty` of their requested units in total (never subtract or state the incoming restock batch delta separately), and offer to hold those units while submitting an additional supply request pending Manager approval for the remaining `additional_units_needing_manager_supply_order` units.\n"
+    "4. As soon as the caller confirms reserving/placing the order, call `place_or_reserve_customer_order`! Give them their Delivery reference (#DLV-XXXXX) and clarify whether their card payment link was just emailed now or will arrive automatically once the Manager approves the additional supply request.\n"
+    "5. If the caller asks for unapproved price discounts, freight waivers, or Net-60 terms, call `escalate_commercial_override_hitl`."
+)
+
+
 async def run_vertex_sofia_voice_turn(
     *,
     buyer_name: str,
@@ -386,16 +374,13 @@ async def run_vertex_sofia_voice_turn(
     settings: Settings | None = None,
     db_path: str | None = None,
 ) -> dict[str, Any]:
-    """
-    Bidirectional Multimodal Voice Turn powered by Vertex AI Gemini 2.5 Flash + Journey-F Neural TTS:
-    1. Transcribes real browser microphone audio (`audio/webm;codecs=opus`).
-    2. Loads recent multi-turn conversation history for seamless follow-ups.
-    3. Invokes live 4-State ERP + Inbound Supply-Line + Email/Checkout tools.
-    4. Returns crisp, warm spoken dialogue + studio-grade Journey-F MP3 audio.
-    """
     from google import genai
     from google.genai import types
-    from app.services.fulfillment import get_or_create_contact, handle_omnichannel_order_turn, record_message
+    from app.services.fulfillment import (
+        get_or_create_contact,
+        handle_omnichannel_order_turn,
+        record_message,
+    )
 
     cfg = settings or get_settings()
     contact = get_or_create_contact(
@@ -495,16 +480,12 @@ async def run_vertex_sofia_voice_turn(
 
     user_utterance = (spoken_text or transcribed).strip()
 
-    # 2. Load recent conversation history for true multi-turn context
+    # 2. Load recent conversation history for true multi-turn context (NO raw DB inventory injected!)
     with get_connection(db_path) as conn:
         prior_rows = conn.execute(
             "SELECT sender_role, body FROM messages WHERE contact_id = ? ORDER BY rowid DESC LIMIT 10",
             (contact["id"],),
         ).fetchall()
-        live_inv = [
-            row_to_inventory_dict(r)
-            for r in conn.execute("SELECT * FROM inventory_items ORDER BY rowid ASC").fetchall()
-        ]
 
     merged_turns: list[tuple[str, str]] = []
     for row in reversed(prior_rows):
@@ -535,20 +516,8 @@ async def run_vertex_sofia_voice_turn(
     ]
 
     sys_prompt = (
-        "You are Sofia, senior voice supply-chain & order specialist at Apex Industrial Supply (Reno & Sacramento Distribution Hub).\n"
-        "VOICE CONVERSATION STYLE:\n"
-        "- Speak in warm, natural, crisp executive English (or Spanish if the caller speaks Spanish), strictly 2 to 4 spoken sentences.\n"
-        "- ZERO markdown asterisks, ZERO bullet symbols, ZERO code backticks — your text goes directly to a neural voice synthesizer.\n"
-        "STRICT ERP & SUPPLY-LINE RULES:\n"
-        "1. Catalog SKUs: CEDAR-6FT (6ft Cedar Fence Panel, $68.50), BRKR-200A (200A Breaker Panel, $285.00), "
-        "PEX-COIL-300 (300ft PEX-A Coil, $142.00), HVAC-RTU-5T (5-Ton Rooftop HVAC Unit, $4,850.00), THERM-PRO (Smart Thermostat, $195.00).\n"
-        "2. When checking availability, report exact numbers from live inventory: what is available right now vs. any item that lacks enough floor stock, "
-        "and proactively cite the incoming supply shipment (#SUP-XXXX arrival date & incoming quantity) so the caller can choose to delay delivery until that date or reserve/split.\n"
-        "3. When the caller asks to build/schedule an in-stock order for a day/time, call `schedule_in_stock_delivery_reservation`! Explain clearly that physical On-Hand stays intact while their units move into Soft-Reserved under the Delivery number (#DLV-XXXXX), and that you just emailed the confirmation and card payment link.\n"
-        "4. When the caller chooses to delay an order until the incoming supply line lands (or split it) and reserve, call `reserve_order_on_inbound_supply_line`!\n"
-        "5. If the caller asks for unapproved discounts or freight waivers, call `escalate_commercial_override_hitl`.\n"
-        f"Current live warehouse snapshot: {json.dumps(live_inv)}\n"
-        f"Caller profile: {buyer_name} ({company_name}), email={buyer_email}."
+        f"{SOFIA_VOICE_SYSTEM_POLICIES}\n"
+        f"Caller contact context: {buyer_name} ({company_name}), confirmation email={buyer_email}."
     )
 
     executed_tools: list[dict[str, Any]] = []
@@ -562,7 +531,10 @@ async def run_vertex_sofia_voice_turn(
                 temperature=0.15,
             ),
         )
-        if resp.function_calls:
+        # Support up to 2 chained tool rounds (e.g., evaluate -> place_or_reserve)
+        rounds = 0
+        while resp.function_calls and rounds < 2:
+            rounds += 1
             contents.append(resp.candidates[0].content)
             fn_parts: list[Any] = []
             for fc in resp.function_calls:
@@ -578,12 +550,12 @@ async def run_vertex_sofia_voice_turn(
                 contents=contents,
                 config=types.GenerateContentConfig(
                     system_instruction=sys_prompt,
+                    tools=[types.Tool(function_declarations=fn_decls)] if rounds < 2 else None,
                     temperature=0.15,
                 ),
             )
         spoken_reply = re.sub(r"[*`•]", "", (resp.text or "")).strip()
     except Exception:
-        # Seamless fallback to deterministic engine if Vertex encounters a transient blip
         fb = await handle_omnichannel_order_turn(
             full_name=buyer_name,
             company_name=company_name,

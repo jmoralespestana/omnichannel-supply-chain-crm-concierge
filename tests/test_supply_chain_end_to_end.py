@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 import httpx
 import pytest
 
+from app.adapters.voice import SOFIA_VOICE_SYSTEM_POLICIES
 from app.config import Settings
 from app.db import init_db
 from app.main import app
@@ -29,104 +30,135 @@ def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     yield db_file
 
 
-def test_static_assets_and_initial_4_bucket_inventory(isolated_db: Path) -> None:
+def test_static_assets_zero_hardcoded_prompt_and_initial_inventory(isolated_db: Path) -> None:
+    # Verify system prompt has ZERO hardcoded SKUs, prices, or #SUP codes
+    for forbidden in ("SOLAR-PANEL", "POWER-INVERTER", "SUP-8840", "1,450", "500"):
+        assert forbidden not in SOFIA_VOICE_SYSTEM_POLICIES
+
     with TestClient(app) as client:
         assert client.get("/").status_code == 200
         assert client.get("/styles.css").status_code == 200
-        assert client.get("/static/styles.css").status_code == 200
         assert client.get("/app.js").status_code == 200
-        assert client.get("/static/app.js").status_code == 200
 
         inv = client.get("/api/v1/inventory").json()["items"]
-        cedar = next(i for i in inv if i["sku"] == "CEDAR-6FT")
-        assert cedar["on_hand_qty"] == 500
-        assert cedar["reserved_qty"] == 0
-        assert cedar["available_qty"] == 500
-        hvac = next(i for i in inv if i["sku"] == "HVAC-RTU-5T")
-        assert hvac["on_hand_qty"] == 4
-        assert hvac["inbound_ref"] == "SUP-8840"
-        assert hvac["inbound_total_qty"] == 15
+        solar = next(i for i in inv if i["sku"] == "SOLAR-PANEL")
+        assert solar["on_hand_qty"] == 500
+        assert solar["reserved_qty"] == 0
+        assert solar["available_qty"] == 500
+        inv_unit = next(i for i in inv if i["sku"] == "POWER-INVERTER")
+        assert inv_unit["on_hand_qty"] == 4
+        assert inv_unit["inbound_ref"] == "SUP-8840"
+        assert inv_unit["inbound_total_qty"] == 15
 
 
-def test_full_erp_soft_reserve_supply_line_card_checkout_and_dispatch(isolated_db: Path) -> None:
+def test_confidentiality_soft_reserve_and_scheduled_restock(isolated_db: Path) -> None:
     with TestClient(app) as client:
-        # Step 1: Multi-item inquiry (in-stock + HVAC shortfall)
+        # Step 1: Inquiry for 10 Power Inverters (covered by Friday restock, MUST NOT leak #SUP-8840, vendor, or batch 15!)
         r1 = client.post(
             "/api/v1/chat",
-            json={
-                "message": "Do you have 50 of the 6ft Cedar Fence Panels, 15 of the 200A Breaker Panels, and 10 of the 5-Ton Rooftop HVAC Units?",
-            },
+            json={"message": "Do you have 50 Commercial Solar Panels and 10 Hybrid Power Inverters?"},
         ).json()
         assert r1["guardrail_triggered"] == "SUPPLY_LINE_SHORTFALL_ADVISORY"
-        assert "SUP-8840" in r1["reply"]
-        assert "500" in r1["reply"]
+        assert "Friday, December 5" in r1["reply"]
+        assert "SUP-" not in r1["reply"]
+        assert "Schneider" not in r1["reply"]
+        assert "500" not in r1["reply"]
+        assert " 15 " not in r1["reply"]
 
-        # Step 2: Schedule in-stock items -> Soft-Reserve #DLV-10421 WITHOUT deducting physical On-Hand!
+        # Step 2: Soft-Reserve In-Stock Order (#DLV-10421) WITHOUT deducting physical On-Hand!
         r2 = client.post(
             "/api/v1/chat",
             json={
-                "message": "Build the order for 50 Cedar Fence Panels and 15 200A Breaker Panels to deliver Thursday, Dec 3 at 09:30 AM.",
+                "message": "Build an immediate order for 50 Commercial Solar Panels and 15 Lithium Battery Modules to deliver Thursday, Dec 3 at 09:30 AM.",
             },
         ).json()
         dlv1 = r2["delivery"]
         assert dlv1["delivery_code"] == "DLV-10421"
         assert dlv1["status"] == "SOFT_RESERVED"
+        assert "SUP-" not in r2["reply"]
 
-        inv_after_res = client.get("/api/v1/inventory").json()["items"]
-        cedar = next(i for i in inv_after_res if i["sku"] == "CEDAR-6FT")
-        assert cedar["on_hand_qty"] == 500  # Physical stock NOT deducted yet!
-        assert cedar["reserved_qty"] == 50
-        assert cedar["available_qty"] == 450
+        inv_after = client.get("/api/v1/inventory").json()["items"]
+        solar = next(i for i in inv_after if i["sku"] == "SOLAR-PANEL")
+        assert solar["on_hand_qty"] == 500  # Physical stock untouched!
+        assert solar["reserved_qty"] == 50
+        assert solar["available_qty"] == 450
 
-        # Hosted checkout page renders 200 OK
-        chk_page = client.get("/checkout/DLV-10421")
-        assert chk_page.status_code == 200
-        assert "DLV-10421" in chk_page.text
+        # Step 3: Card payment + Physical Truck Dispatch -> On-Hand drops 500 -> 450!
+        assert client.post("/api/v1/checkout/DLV-10421/pay", json={"card_last4": "4242"}).status_code == 200
+        assert client.post("/api/v1/deliveries/DLV-10421/dispatch").status_code == 200
+        solar_disp = next(
+            i for i in client.get("/api/v1/inventory").json()["items"] if i["sku"] == "SOLAR-PANEL"
+        )
+        assert solar_disp["on_hand_qty"] == 450
+        assert solar_disp["reserved_qty"] == 0
 
-        # Step 3: Delay & reserve 10 HVAC units on Inbound Supply #SUP-8840 -> #DLV-10422
-        r3 = client.post(
+
+def test_excess_demand_additional_supply_po_manager_approval_flow(isolated_db: Path) -> None:
+    with TestClient(app) as client:
+        # Ask for 22 Power Inverters (> 4 floor + 15 restock = 19 -> deficit of 3!)
+        r_chk = client.post(
+            "/api/v1/chat",
+            json={"message": "I need 50 Commercial Solar Panels and 22 Hybrid Power Inverters."},
+        ).json()
+        assert r_chk["guardrail_triggered"] == "ADDITIONAL_SUPPLY_PO_ADVISORY"
+        assert "19" in r_chk["reply"]
+        assert "3" in r_chk["reply"]
+        assert "SUP-8840" not in r_chk["reply"]
+
+        # Confirm reserving all + submitting additional supply request pending Manager approval
+        r_res = client.post(
             "/api/v1/chat",
             json={
-                "message": "Delay consolidated delivery for 10 5-Ton Rooftop HVAC Units until Friday, Dec 5 at 01:00 PM and reserve them.",
+                "message": "Go ahead and reserve all 50 Solar Panels and all 22 Power Inverters, and submit the additional supply request pending Manager approval.",
             },
         ).json()
-        dlv2 = r3["delivery"]
-        assert dlv2["delivery_code"] == "DLV-10422"
-        assert dlv2["status"] == "INBOUND_RESERVED"
-        assert dlv2["inbound_supply_ref"] == "SUP-8840"
+        dlv = r_res["delivery"]
+        assert dlv["delivery_code"] == "DLV-10421"
+        assert dlv["status"] == "PENDING_SUPPLY_APPROVAL"
+        assert dlv["awaiting_manager_approval"] is True
+        assert dlv["checkout_url"] == ""
+        assert len(dlv["purchase_orders"]) == 1
+        assert dlv["purchase_orders"][0]["po_code"] == "PO-5001"
+        assert dlv["purchase_orders"][0]["deficit_qty"] == 3
+        assert "PO-5001" not in r_res["reply"]  # Confidential from customer!
+        assert "SUP-8840" not in r_res["reply"]
 
-        inv_after_sup = client.get("/api/v1/inventory").json()["items"]
-        hvac = next(i for i in inv_after_sup if i["sku"] == "HVAC-RTU-5T")
-        assert hvac["on_hand_qty"] == 4
-        assert hvac["reserved_qty"] == 4
-        assert hvac["available_qty"] == 0
-        assert hvac["inbound_allocated_qty"] == 6
-        assert hvac["inbound_free_qty"] == 9
+        # Verify first email has NO active payment link and zero internal codes
+        snap1 = client.get("/api/v1/cockpit/snapshot").json()
+        assert len(snap1["emails"]) == 1
+        em1_html = snap1["emails"][0]["html_body"]
+        assert "Pending Manager Approval" in em1_html
+        assert "Confirm &amp; Pay" not in em1_html
+        assert "SUP-8840" not in em1_html
+        assert "PO-5001" not in em1_html
 
-        # Step 4: Confirm Card Payment on DLV-10421 -> PAID_CONFIRMED (On-Hand still 500 until truck leaves!)
-        r_pay = client.post(
-            "/api/v1/checkout/DLV-10421/pay",
-            json={"cardholder_name": "Juan Ignacio Morales", "card_last4": "4242"},
-        ).json()
-        assert r_pay["status"] == "PAID_CONFIRMED"
-        cedar_paid = next(
-            i for i in client.get("/api/v1/inventory").json()["items"] if i["sku"] == "CEDAR-6FT"
-        )
-        assert cedar_paid["on_hand_qty"] == 500
-        assert cedar_paid["reserved_qty"] == 50
+        # Verify early card payment is blocked (HTTP 409) before Manager approves PO-5001
+        early_pay = client.post("/api/v1/checkout/DLV-10421/pay", json={"card_last4": "4242"})
+        assert early_pay.status_code == 409
 
-        # Step 5: Warehouse Truck Dispatch -> Physical On-Hand drops 500 -> 450 and Reserved drops 50 -> 0!
-        r_disp = client.post("/api/v1/deliveries/DLV-10421/dispatch").json()
-        assert r_disp["status"] == "DISPATCHED"
-        cedar_disp = next(
-            i for i in client.get("/api/v1/inventory").json()["items"] if i["sku"] == "CEDAR-6FT"
-        )
-        assert cedar_disp["on_hand_qty"] == 450
-        assert cedar_disp["reserved_qty"] == 0
-        assert cedar_disp["available_qty"] == 450
+        # Manager approves PO-5001 in Cockpit -> unlocks delivery & sends Email #2 with active Card Link!
+        r_app = client.post("/api/v1/purchase-orders/PO-5001/approve")
+        assert r_app.status_code == 200
+        app_body = r_app.json()
+        assert app_body["status"] == "APPROVED"
+        assert app_body["delivery_status"] == "INBOUND_RESERVED"
+        assert "/checkout/DLV-10421" in app_body["checkout_url"]
+
+        snap2 = client.get("/api/v1/cockpit/snapshot").json()
+        assert len(snap2["emails"]) == 2
+        latest_email_html = snap2["emails"][0]["html_body"]
+        assert "Confirm &amp; Pay" in latest_email_html
+        assert "SUP-8840" not in latest_email_html
+        assert "PO-5001" not in latest_email_html
+
+        # Now customer pays by card & warehouse dispatches truck!
+        pay_ok = client.post("/api/v1/checkout/DLV-10421/pay", json={"card_last4": "4242"})
+        assert pay_ok.status_code == 200
+        disp_ok = client.post("/api/v1/deliveries/DLV-10421/dispatch")
+        assert disp_ok.status_code == 200
 
 
-async def test_live_ghl_v2_and_n8n_mock_transports_plus_hitl_and_ws(isolated_db: Path) -> None:
+async def test_live_ghl_v2_and_n8n_mock_transports_plus_ws(isolated_db: Path) -> None:
     ghl_calls: list[str] = []
     n8n_calls: list[dict] = []
 
@@ -166,7 +198,7 @@ async def test_live_ghl_v2_and_n8n_mock_transports_plus_hitl_and_ws(isolated_db:
             company_name="Morales Build LLC",
             phone="+17755550199",
             email="juan@moralesbuild-demo.com",
-            message="Build the order for 20 PEX coils to deliver Thursday at 10:00 AM.",
+            message="Build the order for 20 Copper Cable Spools to deliver Thursday at 10:00 AM.",
             settings=cfg,
             db_path=str(isolated_db),
             ghl_http_client=mock_ghl,
@@ -200,9 +232,10 @@ async def test_live_ghl_v2_and_n8n_mock_transports_plus_hitl_and_ws(isolated_db:
         with client.websocket_connect("/api/v1/voice/ws?buyer_name=Juan+Morales") as ws:
             g = ws.receive_json()
             assert g["type"] == "ca_632_greeting"
-            ws.send_json({"type": "user_utterance", "text": "Do you have 30 cedar fence panels?"})
+            ws.send_json({"type": "user_utterance", "text": "Do you have 30 Commercial Solar Panels?"})
             u = ws.receive_json()
-            assert "Cedar" in u["spoken_text"]
+            assert "Solar" in u["spoken_text"]
+            assert "500" not in u["spoken_text"]
             ws.send_json({"type": "end_call", "duration_seconds": 25})
             done = ws.receive_json()
             assert done["type"] == "call_synced"

@@ -69,8 +69,8 @@
         <div>
           <div class="panel">
             <h2>
-              <span>📦 Live 4-State Warehouse Inventory &amp; Inbound Supply Lines</span>
-              <span class="pill live">Physical On-Hand Untouched on Soft-Reserve</span>
+              <span>📦 Internal 4-State ERP Ledger &amp; Supply Lines</span>
+              <span class="pill live">🔒 #SUP &amp; #PO Confidential from Caller</span>
             </h2>
             <table class="erp-table">
               <thead>
@@ -141,16 +141,16 @@
           </div>
           <div class="story-pills">
             <button class="prompt-pill" onclick="runStoryStep(0)">
-              1️⃣ Multi-Item Stock Check (50 Cedar, 15 Breakers &amp; 10 HVAC Shortfall)
+              1️⃣ Stock Check: 50 Solar Panels + 22 Power Inverters (Exceeds Restock)
             </button>
             <button class="prompt-pill" onclick="runStoryStep(1)">
-              2️⃣ Soft-Reserve In-Stock Order (#DLV-10421 · Thu 9:30 AM + Email)
+              2️⃣ Reserve All + Request Additional Supply (Holds Card Link for Manager)
             </button>
             <button class="prompt-pill" onclick="runStoryStep(2)">
-              3️⃣ Delay &amp; Reserve 10 HVAC on Supply #SUP-8840 (Fri Dec 5 + Email)
+              3️⃣ In-Stock Order: Soft-Reserve 50 Solar Panels &amp; 15 Battery Modules
             </button>
             <button class="prompt-pill" onclick="runStoryStep(3)">
-              4️⃣ Ask Unapproved 15% Discount (Escalates to Manager HITL)
+              4️⃣ Scheduled Restock: Reserve 10 Power Inverters for Friday Dec 5
             </button>
           </div>
 
@@ -180,6 +180,14 @@
 
     <!-- ==================== VIEW 3: WAREHOUSE, GHL v2 & n8n OPS COCKPIT ==================== -->
     <section id="view-ops" class="hidden">
+      <div class="panel" style="margin-bottom:0.9rem;">
+        <h2>
+          <span>📋 Supply Operations Manager — Additional Supply Purchase Orders (`#PO-XXXXX`)</span>
+          <span class="pill preview">Approving Unlocks &amp; Emails Customer Card Payment Link</span>
+        </h2>
+        <div id="ops-po-queue"></div>
+      </div>
+
       <div class="cockpit-split">
         <div class="panel">
           <h2>
@@ -187,7 +195,7 @@
             <span class="pill preview">Soft-Reserve → Paid → Physical Dispatch</span>
           </h2>
           <p style="font-size:0.8rem;color:var(--text-muted);margin-bottom:0.75rem;">
-            Physical <code>On-Hand</code> stock (e.g. <code>500</code> Cedar Panels) remains untouched while reserved. Clicking <strong>Dispatch Truck</strong> deducts physical stock (<code>500 → 450</code>) and clears the reservation.
+            Physical <code>On-Hand</code> stock (e.g. <code>500</code> Solar Panels) remains untouched while reserved. Clicking <strong>Dispatch Truck</strong> deducts physical stock (<code>500 → 450</code>) and clears the reservation.
           </p>
           <div id="ops-deliveries-dock"></div>
         </div>

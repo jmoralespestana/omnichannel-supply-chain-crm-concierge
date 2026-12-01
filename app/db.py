@@ -61,6 +61,7 @@ def init_db(db_path: str | None = None) -> None:
                 inbound_allocated_qty INTEGER NOT NULL DEFAULT 0,
                 inbound_arrival_date TEXT NOT NULL,
                 inbound_arrival_display TEXT NOT NULL,
+                supplemental_arrival_display TEXT NOT NULL DEFAULT 'Wednesday, December 10',
                 supplier_name TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -114,9 +115,26 @@ def init_db(db_path: str | None = None) -> None:
                 requested_qty INTEGER NOT NULL,
                 reserved_from_on_hand_qty INTEGER NOT NULL,
                 allocated_from_inbound_qty INTEGER NOT NULL,
+                allocated_from_po_qty INTEGER NOT NULL DEFAULT 0,
                 unit_price_cents INTEGER NOT NULL,
                 line_total_cents INTEGER NOT NULL,
-                inbound_ref TEXT NOT NULL DEFAULT 'NONE'
+                inbound_ref TEXT NOT NULL DEFAULT 'NONE',
+                po_code TEXT NOT NULL DEFAULT 'NONE'
+            );
+
+            CREATE TABLE IF NOT EXISTS purchase_orders (
+                po_code TEXT PRIMARY KEY,
+                delivery_code TEXT NOT NULL REFERENCES deliveries(delivery_code) ON DELETE CASCADE,
+                contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+                sku TEXT NOT NULL,
+                product_name TEXT NOT NULL,
+                deficit_qty INTEGER NOT NULL,
+                supplier_name TEXT NOT NULL,
+                estimated_arrival_display TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'PENDING_MANAGER_APPROVAL',
+                approved_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                approved_at TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS emails_outbox (
@@ -145,6 +163,7 @@ def init_db(db_path: str | None = None) -> None:
                 id TEXT PRIMARY KEY,
                 contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
                 delivery_code TEXT NOT NULL DEFAULT '',
+                po_code TEXT NOT NULL DEFAULT '',
                 reason TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'PENDING',
                 resolved_by TEXT NOT NULL DEFAULT '',
@@ -181,14 +200,37 @@ def init_db(db_path: str | None = None) -> None:
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 next_num INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS po_seq (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                next_num INTEGER NOT NULL
+            );
             """
         )
-        seq_row = conn.execute("SELECT next_num FROM delivery_seq WHERE id = 1").fetchone()
-        if seq_row is None:
-            conn.execute("INSERT INTO delivery_seq (id, next_num) VALUES (1, 10421)")
 
-        existing_inv = conn.execute("SELECT COUNT(*) FROM inventory_items").fetchone()[0]
-        if existing_inv == 0:
+        # Safe column migrations if upgrading an existing local SQLite file
+        inv_cols = {r[1] for r in conn.execute("PRAGMA table_info(inventory_items)").fetchall()}
+        if "supplemental_arrival_display" not in inv_cols:
+            conn.execute(
+                "ALTER TABLE inventory_items ADD COLUMN supplemental_arrival_display TEXT NOT NULL DEFAULT 'Wednesday, December 10'"
+            )
+        dl_cols = {r[1] for r in conn.execute("PRAGMA table_info(delivery_lines)").fetchall()}
+        if "allocated_from_po_qty" not in dl_cols:
+            conn.execute("ALTER TABLE delivery_lines ADD COLUMN allocated_from_po_qty INTEGER NOT NULL DEFAULT 0")
+        if "po_code" not in dl_cols:
+            conn.execute("ALTER TABLE delivery_lines ADD COLUMN po_code TEXT NOT NULL DEFAULT 'NONE'")
+        hitl_cols = {r[1] for r in conn.execute("PRAGMA table_info(hitl_requests)").fetchall()}
+        if "po_code" not in hitl_cols:
+            conn.execute("ALTER TABLE hitl_requests ADD COLUMN po_code TEXT NOT NULL DEFAULT ''")
+
+        if conn.execute("SELECT next_num FROM delivery_seq WHERE id = 1").fetchone() is None:
+            conn.execute("INSERT INTO delivery_seq (id, next_num) VALUES (1, 10421)")
+        if conn.execute("SELECT next_num FROM po_seq WHERE id = 1").fetchone() is None:
+            conn.execute("INSERT INTO po_seq (id, next_num) VALUES (1, 5001)")
+
+        existing_skus = {r[0] for r in conn.execute("SELECT sku FROM inventory_items").fetchall()}
+        expected_skus = {item.sku for item in SEED_CATALOG}
+        if not existing_skus or existing_skus != expected_skus:
             seed_inventory_table(conn)
         conn.commit()
 
@@ -203,8 +245,8 @@ def seed_inventory_table(conn: sqlite3.Connection) -> None:
                 sku, name, category, unit, unit_price_cents,
                 on_hand_qty, reserved_qty, inbound_ref, inbound_total_qty,
                 inbound_allocated_qty, inbound_arrival_date, inbound_arrival_display,
-                supplier_name, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?)
+                supplemental_arrival_display, supplier_name, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?, ?)
             """,
             (
                 item.sku,
@@ -217,6 +259,7 @@ def seed_inventory_table(conn: sqlite3.Connection) -> None:
                 item.inbound_total_qty,
                 item.inbound_arrival_date,
                 item.inbound_arrival_display,
+                item.supplemental_arrival_display,
                 item.supplier_name,
                 now,
             ),
@@ -230,12 +273,85 @@ def next_delivery_code(conn: sqlite3.Connection) -> str:
     return f"DLV-{num}"
 
 
+def next_po_code(conn: sqlite3.Connection) -> str:
+    row = conn.execute("SELECT next_num FROM po_seq WHERE id = 1").fetchone()
+    num = int(row["next_num"]) if row else 5001
+    conn.execute("UPDATE po_seq SET next_num = ? WHERE id = 1", (num + 1,))
+    return f"PO-{num}"
+
+
 def row_to_inventory_dict(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["unit_price_usd"] = round(d["unit_price_cents"] / 100, 2)
     d["available_qty"] = max(0, int(d["on_hand_qty"]) - int(d["reserved_qty"]))
     d["inbound_free_qty"] = max(0, int(d["inbound_total_qty"]) - int(d["inbound_allocated_qty"]))
     return d
+
+
+def sanitize_inventory_for_customer_agent(
+    inv: dict[str, Any], requested_qty: int | None = None
+) -> dict[str, Any]:
+    """
+    Defense-in-Depth Customer Boundary Projection:
+    Computes fulfillment feasibility dynamically from live SQLite inventory while stripping ALL
+    confidential purchasing/warehouse fields (`inbound_ref` #SUP, `supplier_name`, `on_hand_qty`,
+    `reserved_qty`, `inbound_total_qty`, `inbound_free_qty`) so neither chat nor LLM voice can ever leak them.
+    """
+    avail = int(inv["available_qty"])
+    inb_free = int(inv["inbound_free_qty"])
+    max_by_restock = avail + inb_free
+
+    base: dict[str, Any] = {
+        "sku": inv["sku"],
+        "product_name": inv["name"],
+        "category": inv["category"],
+        "unit": inv["unit"],
+        "unit_price_usd": inv["unit_price_usd"],
+    }
+    if requested_qty is None or requested_qty <= 0:
+        base["in_stock_for_immediate_dispatch"] = avail > 0
+        base["next_restock_date"] = inv["inbound_arrival_display"]
+        return base
+
+    req = int(requested_qty)
+    if req <= avail:
+        base.update(
+            {
+                "requested_qty": req,
+                "fulfillment_tier": "IMMEDIATE_IN_STOCK",
+                "can_fulfill_all_immediately": True,
+                "line_subtotal_usd": round((inv["unit_price_cents"] * req) / 100, 2),
+            }
+        )
+    elif req <= max_by_restock:
+        base.update(
+            {
+                "requested_qty": req,
+                "fulfillment_tier": "COVERED_BY_SCHEDULED_RESTOCK",
+                "can_fulfill_all_immediately": False,
+                "ready_today_qty": avail,
+                "shortfall_today_qty": req - avail,
+                "can_fulfill_all_on_scheduled_restock": True,
+                "scheduled_restock_date": inv["inbound_arrival_display"],
+                "line_subtotal_usd": round((inv["unit_price_cents"] * req) / 100, 2),
+            }
+        )
+    else:
+        deficit = req - max_by_restock
+        base.update(
+            {
+                "requested_qty": req,
+                "fulfillment_tier": "REQUIRES_ADDITIONAL_MANAGER_SUPPLY_APPROVAL",
+                "can_fulfill_all_immediately": False,
+                "ready_today_qty": avail,
+                "max_coverable_by_scheduled_restock_qty": max_by_restock,
+                "scheduled_restock_date": inv["inbound_arrival_display"],
+                "additional_units_needing_manager_supply_order": deficit,
+                "estimated_complete_date_after_manager_approval": inv["supplemental_arrival_display"],
+                "line_subtotal_usd": round((inv["unit_price_cents"] * req) / 100, 2),
+            }
+        )
+    return base
 
 
 def row_to_contact_dict(row: sqlite3.Row) -> dict[str, Any]:
