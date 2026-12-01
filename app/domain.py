@@ -20,7 +20,7 @@ DeliveryStatus = Literal[
 CA_TWO_PARTY_NOTICE_EN = (
     "Thank you for calling Apex Industrial Supply. "
     "For quality assurance and California two-party consent compliance, "
-    "this call is recorded and assisted initially by Marcus, our AI supply-chain desk."
+    "this call is recorded and assisted initially by Sofia, our AI supply-chain desk."
 )
 
 TAX_RATE_BPS = 825  # 8.25% commercial sales tax in integer basis points

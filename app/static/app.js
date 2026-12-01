@@ -4,15 +4,25 @@ const WS_BASE = IS_FILE_PROTO
   ? "ws://localhost:8095"
   : `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}`;
 
-const marcusAudio = new Audio();
-marcusAudio.preload = "auto";
+const SILENT_WAV_URI =
+  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+const sofiaAudio = new Audio();
+sofiaAudio.preload = "auto";
 
 const state = {
   snapshot: null,
   activeView: "buyer",
-  autoTts: false,
+  autoTts: true,
+  handsFreeMode: true,
+  audioUnlocked: false,
   voiceWs: null,
   voiceStartedAt: 0,
+  mediaRecorder: null,
+  micStream: null,
+  vadInterval: null,
+  audioCtx: null,
+  audioChunks: [],
   checkoutDeliveryCode: null,
 };
 
@@ -33,18 +43,39 @@ function fmtUsd(n, dec = 2) {
   );
 }
 
-function stopAudio() {
+function unlockBrowserAudio() {
+  if (state.audioUnlocked) return;
   try {
-    marcusAudio.pause();
-    marcusAudio.currentTime = 0;
+    sofiaAudio.src = SILENT_WAV_URI;
+    const p = sofiaAudio.play();
+    if (p && typeof p.then === "function") {
+      p.then(() => {
+        sofiaAudio.pause();
+        sofiaAudio.currentTime = 0;
+        state.audioUnlocked = true;
+      }).catch(() => {});
+    } else {
+      state.audioUnlocked = true;
+    }
   } catch (_) {}
-  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
 }
 
-async function speakText(b64, fallbackText) {
-  stopAudio();
-  let mp3 = b64 || "";
-  if (!mp3 && fallbackText) {
+function stopSofiaAudio() {
+  try {
+    sofiaAudio.onended = null;
+    sofiaAudio.onerror = null;
+    sofiaAudio.pause();
+    sofiaAudio.currentTime = 0;
+  } catch (_) {}
+  if ("speechSynthesis" in window) {
+    window.speechSynthesis.cancel();
+  }
+}
+
+async function playSofiaMp3(mp3Base64, fallbackText = "", onEnded = null) {
+  stopSofiaAudio();
+  let b64 = mp3Base64 || "";
+  if (!b64 && fallbackText) {
     try {
       const r = await fetch(`${API_BASE}/api/v1/voice/tts`, {
         method: "POST",
@@ -52,29 +83,74 @@ async function speakText(b64, fallbackText) {
         body: JSON.stringify({ text: fallbackText }),
       });
       const d = await r.json();
-      mp3 = d.audio_mp3_base64 || "";
+      b64 = d.audio_mp3_base64 || "";
     } catch (_) {}
   }
-  if (mp3) {
-    marcusAudio.src = "data:audio/mp3;base64," + mp3;
+
+  if (b64) {
+    sofiaAudio.src = "data:audio/mp3;base64," + b64;
+    sofiaAudio.onended = () => {
+      sofiaAudio.onended = null;
+      if (typeof onEnded === "function") onEnded();
+    };
+    sofiaAudio.onerror = () => {
+      sofiaAudio.onerror = null;
+      if (typeof onEnded === "function") onEnded();
+    };
     try {
-      await marcusAudio.play();
+      await sofiaAudio.play();
+      state.audioUnlocked = true;
       return;
-    } catch (_) {}
+    } catch (err) {
+      console.warn("Audio play blocked or failed:", err);
+    }
   }
+
   if ("speechSynthesis" in window && fallbackText) {
     const u = new SpeechSynthesisUtterance(fallbackText);
     u.lang = "en-US";
+    u.onend = () => {
+      if (typeof onEnded === "function") onEnded();
+    };
     window.speechSynthesis.speak(u);
+    if ((window.speechSynthesis.getVoices() || []).length === 0 && typeof onEnded === "function") {
+      setTimeout(onEnded, 300);
+    }
+  } else if (typeof onEnded === "function") {
+    setTimeout(onEnded, 200);
   }
 }
 
 function toggleAutoTts() {
+  unlockBrowserAudio();
   state.autoTts = !state.autoTts;
-  if (!state.autoTts) stopAudio();
+  if (!state.autoTts) stopSofiaAudio();
   const btn = document.getElementById("btn-tts-toggle");
-  btn.textContent = state.autoTts ? "🔊 Voice TTS: ON" : "🔇 Voice TTS: OFF";
+  btn.textContent = state.autoTts ? "🔊 Chat Voice: ON" : "🔇 Chat Voice: OFF";
   btn.className = state.autoTts ? "btn-xs approve" : "btn-xs";
+}
+
+function toggleHandsFree() {
+  state.handsFreeMode = !state.handsFreeMode;
+  const btn = document.getElementById("btn-handsfree");
+  if (btn) {
+    btn.textContent = state.handsFreeMode ? "🔁 Hands-Free: ON" : "🔁 Hands-Free: OFF";
+    btn.className = state.handsFreeMode ? "btn-xs approve" : "btn-xs";
+  }
+  if (!state.handsFreeMode && state.mediaRecorder && state.mediaRecorder.state === "recording") {
+    stopMicCaptureOnly(true);
+  } else if (state.handsFreeMode && state.voiceWs && sofiaAudio.paused) {
+    startSmartVoiceCapture();
+  }
+}
+
+async function speakMessageById(msgId) {
+  unlockBrowserAudio();
+  if (!state.snapshot) return;
+  const msg = (state.snapshot.messages || []).find((m) => m.id === msgId);
+  if (msg && msg.body) {
+    await playSofiaMp3("", msg.body);
+  }
 }
 
 function switchView(view) {
@@ -87,6 +163,7 @@ function switchView(view) {
 }
 
 async function runStoryStep(idx) {
+  unlockBrowserAudio();
   if (STORY_STEPS[idx]) {
     await sendOrderMessage(STORY_STEPS[idx]);
   }
@@ -94,6 +171,7 @@ async function runStoryStep(idx) {
 
 async function submitChat(e) {
   e.preventDefault();
+  unlockBrowserAudio();
   const inp = document.getElementById("chat-input");
   const txt = inp.value.trim();
   if (!txt) return;
@@ -122,8 +200,253 @@ async function sendOrderMessage(message) {
   });
   const data = await res.json();
   await refreshSnapshot();
-  if (state.autoTts && !data.bot_silenced && data.reply) {
-    await speakText(data.audio_mp3_base64, data.reply);
+  if (state.autoTts && !data.bot_silenced && (data.audio_mp3_base64 || data.reply)) {
+    await playSofiaMp3(data.audio_mp3_base64, data.reply || "");
+  }
+}
+
+function stopMicCaptureOnly(discard = false) {
+  if (state.vadInterval) {
+    clearInterval(state.vadInterval);
+    state.vadInterval = null;
+  }
+  const bar = document.getElementById("mic-level-bar");
+  if (bar) bar.style.width = "0%";
+  if (state.mediaRecorder && state.mediaRecorder.state === "recording") {
+    state.mediaRecorder._discardOnStop = discard;
+    state.mediaRecorder.stop();
+  } else if (state.micStream) {
+    state.micStream.getTracks().forEach((t) => t.stop());
+    state.micStream = null;
+  }
+}
+
+function appendVoiceTurn(who, text) {
+  const el = document.getElementById("voice-log");
+  if (!el || !text) return;
+  const d = document.createElement("div");
+  d.style.padding = "0.28rem 0.45rem";
+  d.style.borderRadius = "6px";
+  d.style.background = who === "YOU" ? "rgba(59,130,246,0.16)" : "rgba(34,197,94,0.14)";
+  d.innerHTML = `<strong>${who === "YOU" ? "🗣️ You:" : "🤖 Sofia:"}</strong> ${text}`;
+  el.appendChild(d);
+  el.scrollTop = el.scrollHeight;
+}
+
+async function toggleVoiceCall() {
+  unlockBrowserAudio();
+  const btn = document.getElementById("voice-btn");
+  const drawer = document.getElementById("voice-drawer");
+  if (state.voiceWs) {
+    stopSofiaAudio();
+    stopMicCaptureOnly(true);
+    const dur = Math.max(8, Math.round((Date.now() - state.voiceStartedAt) / 1000));
+    try {
+      state.voiceWs.send(JSON.stringify({ type: "end_call", duration_seconds: dur }));
+      state.voiceWs.close();
+    } catch (_) {}
+    state.voiceWs = null;
+    btn.classList.remove("active-call");
+    btn.textContent = "🎙️ Speak Live with Sofia Now (Bidirectional Mic · Zero Phone Exposed · CA § 632)";
+    drawer.classList.add("hidden");
+    setTimeout(refreshSnapshot, 350);
+    return;
+  }
+
+  document.getElementById("voice-log").innerHTML = "";
+  document.getElementById("voice-status").textContent = "⏳ Connecting secure voice line with Sofia…";
+  drawer.classList.remove("hidden");
+
+  const qs = new URLSearchParams({
+    buyer_name: document.getElementById("buyer-name").value || "Juan Ignacio Morales",
+    company_name: document.getElementById("buyer-company").value || "Morales Commercial Build LLC",
+    buyer_email: document.getElementById("buyer-email").value || "juan@reynoldscontracting-demo.com",
+    buyer_phone: document.getElementById("buyer-phone").value || "+17755550190",
+  });
+  const ws = new WebSocket(`${WS_BASE}/api/v1/voice/ws?${qs}`);
+  state.voiceWs = ws;
+  state.voiceStartedAt = Date.now();
+  btn.classList.add("active-call");
+  btn.textContent = "⏹️ Hang Up & Sync Call Transcript/Summary to GoHighLevel v2";
+
+  ws.onmessage = async (ev) => {
+    const data = JSON.parse(ev.data);
+    if (data.type === "ca_632_greeting") {
+      document.getElementById("voice-ca-notice").textContent = "⚖️ " + data.spoken_text;
+      document.getElementById("voice-status").textContent = "🔊 Sofia speaking (CA § 632 Disclosure)…";
+      appendVoiceTurn("SOFIA", data.spoken_text);
+      await playSofiaMp3(data.audio_mp3_base64, data.spoken_text, () => {
+        if (!state.voiceWs) return;
+        if (state.handsFreeMode) {
+          startSmartVoiceCapture();
+        } else {
+          document.getElementById("voice-status").textContent = "🟢 Your turn: click '🎤 Speak' or type below";
+        }
+      });
+    } else if (data.type === "assistant_utterance") {
+      if (data.user_transcript) {
+        appendVoiceTurn("YOU", data.user_transcript);
+      }
+      if (data.bot_silenced) {
+        document.getElementById("voice-status").textContent = "✋ Human dispatcher took over the call (AI silenced)";
+        refreshSnapshot();
+        return;
+      }
+      const toolsUsed = (data.tool_calls || []).map((t) => t.name).join(", ");
+      document.getElementById("voice-status").textContent = toolsUsed
+        ? `🔊 Sofia speaking (Tools invoked: ${toolsUsed})…`
+        : "🔊 Sofia speaking…";
+      if (data.spoken_text) {
+        appendVoiceTurn("SOFIA", data.spoken_text);
+      }
+      refreshSnapshot();
+      await playSofiaMp3(data.audio_mp3_base64, data.spoken_text || "", () => {
+        if (!state.voiceWs) return;
+        if (state.handsFreeMode) {
+          startSmartVoiceCapture();
+        } else {
+          document.getElementById("voice-status").textContent = "🟢 Your turn: click '🎤 Speak' or type below";
+        }
+      });
+    } else if (data.type === "call_synced") {
+      refreshSnapshot();
+    }
+  };
+}
+
+function sendVoiceUtterance() {
+  unlockBrowserAudio();
+  const inp = document.getElementById("voice-input");
+  const txt = inp.value.trim();
+  if (!txt || !state.voiceWs) return;
+  stopSofiaAudio();
+  stopMicCaptureOnly(true);
+  inp.value = "";
+  document.getElementById("voice-status").textContent = "🧠 Sofia checking live ERP stock & supply lines…";
+  state.voiceWs.send(JSON.stringify({ type: "user_utterance", text: txt }));
+}
+
+async function toggleAudioRecording() {
+  unlockBrowserAudio();
+  if (!state.voiceWs) {
+    alert("Start the live call with Sofia using the green button above first.");
+    return;
+  }
+  if (state.mediaRecorder && state.mediaRecorder.state === "recording") {
+    stopMicCaptureOnly(false);
+    return;
+  }
+  stopSofiaAudio();
+  await startSmartVoiceCapture();
+}
+
+async function startSmartVoiceCapture() {
+  const recBtn = document.getElementById("btn-record-audio");
+  if (!state.voiceWs) return;
+  if (state.mediaRecorder && state.mediaRecorder.state === "recording") return;
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    if (!state.voiceWs) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    state.micStream = stream;
+    state.audioChunks = [];
+    const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+      ? "audio/webm;codecs=opus"
+      : "audio/webm";
+    const mr = new MediaRecorder(stream, { mimeType });
+    mr._discardOnStop = false;
+    state.mediaRecorder = mr;
+
+    mr.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) state.audioChunks.push(e.data);
+    };
+
+    mr.onstop = async () => {
+      if (state.vadInterval) {
+        clearInterval(state.vadInterval);
+        state.vadInterval = null;
+      }
+      const bar = document.getElementById("mic-level-bar");
+      if (bar) bar.style.width = "0%";
+      stream.getTracks().forEach((t) => t.stop());
+      state.micStream = null;
+      if (recBtn) recBtn.textContent = "🎤 Speak";
+
+      if (mr._discardOnStop || !state.voiceWs || state.audioChunks.length === 0) {
+        return;
+      }
+      const blob = new Blob(state.audioChunks, { type: "audio/webm" });
+      if (blob.size < 800) return;
+
+      const buf = await blob.arrayBuffer();
+      let binary = "";
+      const bytes = new Uint8Array(buf);
+      for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
+      const b64 = btoa(binary);
+      document.getElementById("voice-status").textContent = "🧠 Listening & executing ERP / Supply-Line tools…";
+      state.voiceWs.send(
+        JSON.stringify({
+          type: "user_audio",
+          audio_base64: b64,
+          mime_type: "audio/webm",
+        })
+      );
+    };
+
+    // Real-time microphone level meter & silence auto-send (Hands-Free VAD)
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx) {
+      if (!state.audioCtx) state.audioCtx = new AudioCtx();
+      if (state.audioCtx.state === "suspended") await state.audioCtx.resume();
+      const source = state.audioCtx.createMediaStreamSource(stream);
+      const analyser = state.audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+      const pcm = new Float32Array(analyser.fftSize);
+      let heardSpeech = false;
+      let speechMs = 0;
+      let silenceAfterSpeechMs = 0;
+      let totalElapsedMs = 0;
+      const bar = document.getElementById("mic-level-bar");
+
+      state.vadInterval = setInterval(() => {
+        if (!state.mediaRecorder || state.mediaRecorder.state !== "recording") return;
+        analyser.getFloatTimeDomainData(pcm);
+        let sumSq = 0;
+        for (let i = 0; i < pcm.length; i++) sumSq += pcm[i] * pcm[i];
+        const rms = Math.sqrt(sumSq / pcm.length);
+        const pct = Math.min(100, Math.round(rms * 550));
+        if (bar) bar.style.width = pct + "%";
+
+        totalElapsedMs += 80;
+        if (rms > 0.018) {
+          speechMs += 80;
+          if (speechMs >= 240) heardSpeech = true;
+          silenceAfterSpeechMs = 0;
+        } else if (heardSpeech) {
+          silenceAfterSpeechMs += 80;
+          if (silenceAfterSpeechMs >= 1350) {
+            stopMicCaptureOnly(false);
+          }
+        }
+        if (totalElapsedMs >= 16000 && heardSpeech) {
+          stopMicCaptureOnly(false);
+        }
+      }, 80);
+    }
+
+    mr.start();
+    if (recBtn) recBtn.textContent = "⏹️ Send What I Said";
+    document.getElementById("voice-status").textContent =
+      "🎤 Listening to you… speak naturally (auto-sends when you pause, or click Send)";
+  } catch (err) {
+    document.getElementById("voice-status").textContent =
+      "⚠️ Microphone permission blocked — allow mic access in browser bar or type below.";
   }
 }
 
@@ -214,79 +537,6 @@ async function resetAll() {
   }
 }
 
-function appendVoiceTurn(who, text) {
-  const el = document.getElementById("voice-log");
-  if (!el || !text) return;
-  const d = document.createElement("div");
-  d.style.padding = "0.28rem 0.45rem";
-  d.style.borderRadius = "6px";
-  d.style.background = who === "YOU" ? "rgba(56,189,248,0.16)" : "rgba(34,197,94,0.14)";
-  d.innerHTML = `<strong>${who === "YOU" ? "🗣️ Contractor:" : "🤖 Marcus:"}</strong> ${text}`;
-  el.appendChild(d);
-  el.scrollTop = el.scrollHeight;
-}
-
-async function toggleVoiceCall() {
-  const btn = document.getElementById("voice-btn");
-  const drawer = document.getElementById("voice-drawer");
-  if (state.voiceWs) {
-    stopAudio();
-    const dur = Math.max(10, Math.round((Date.now() - state.voiceStartedAt) / 1000));
-    try {
-      state.voiceWs.send(JSON.stringify({ type: "end_call", duration_seconds: dur }));
-      state.voiceWs.close();
-    } catch (_) {}
-    state.voiceWs = null;
-    btn.classList.remove("active-call");
-    btn.textContent = "🎙️ Start Live Browser Voice Call with Marcus (Zero Phone Exposed · CA § 632)";
-    drawer.classList.add("hidden");
-    setTimeout(refreshSnapshot, 350);
-    return;
-  }
-
-  document.getElementById("voice-log").innerHTML = "";
-  drawer.classList.remove("hidden");
-  const qs = new URLSearchParams({
-    buyer_name: document.getElementById("buyer-name").value || "Juan Ignacio Morales",
-    company_name: document.getElementById("buyer-company").value || "Morales Commercial Build LLC",
-    buyer_email: document.getElementById("buyer-email").value || "juan@reynoldscontracting-demo.com",
-    buyer_phone: document.getElementById("buyer-phone").value || "+17755550190",
-  });
-  const ws = new WebSocket(`${WS_BASE}/api/v1/voice/ws?${qs}`);
-  state.voiceWs = ws;
-  state.voiceStartedAt = Date.now();
-  btn.classList.add("active-call");
-  btn.textContent = "⏹️ End Voice Call & Sync Transcript to GoHighLevel API v2";
-
-  ws.onmessage = async (ev) => {
-    const data = JSON.parse(ev.data);
-    if (data.type === "ca_632_greeting") {
-      document.getElementById("voice-ca-notice").textContent = "⚖️ " + data.spoken_text;
-      document.getElementById("voice-status").textContent = "🔊 Marcus speaking (CA § 632 Statutory Notice)…";
-      appendVoiceTurn("MARCUS", data.spoken_text);
-      await speakText(data.audio_mp3_base64, data.spoken_text);
-      document.getElementById("voice-status").textContent = "🟢 Live Voice Connected — type/speak an order below";
-    } else if (data.type === "assistant_utterance") {
-      appendVoiceTurn("YOU", data.user_transcript);
-      if (data.spoken_text) appendVoiceTurn("MARCUS", data.spoken_text);
-      refreshSnapshot();
-      await speakText(data.audio_mp3_base64, data.spoken_text);
-      document.getElementById("voice-status").textContent = "🟢 Ready for next spoken turn";
-    } else if (data.type === "call_synced") {
-      refreshSnapshot();
-    }
-  };
-}
-
-function sendVoiceUtterance() {
-  const inp = document.getElementById("voice-input");
-  const txt = inp.value.trim();
-  if (!txt || !state.voiceWs) return;
-  inp.value = "";
-  document.getElementById("voice-status").textContent = "🧠 Checking live ERP stock & supply lines…";
-  state.voiceWs.send(JSON.stringify({ type: "user_utterance", text: txt }));
-}
-
 async function refreshSnapshot() {
   const res = await fetch(`${API_BASE}/api/v1/cockpit/snapshot`);
   const snap = await res.json();
@@ -295,7 +545,6 @@ async function refreshSnapshot() {
 }
 
 function renderAll(snap) {
-  // Header status pills
   const ghlPill = document.getElementById("ghl-pill");
   if (snap.ghl.live_connected) {
     ghlPill.className = "pill live";
@@ -305,11 +554,7 @@ function renderAll(snap) {
     ghlPill.textContent = "🟡 GHL API v2: Sandbox Dual-Write";
   }
 
-  // Badges
   const emailBadge = document.getElementById("email-badge");
-  const unpaidEmails = (snap.deliveries || []).filter((d) =>
-    ["SOFT_RESERVED", "INBOUND_RESERVED"].includes(d.status)
-  ).length;
   emailBadge.textContent = snap.emails.length;
   emailBadge.classList.toggle("hidden", snap.emails.length === 0);
 
@@ -344,10 +589,15 @@ function renderAll(snap) {
     })
     .join("");
 
-  // 2. Render Active Deliveries on Buyer View & Ops Dock
+  // 2. Render Active Deliveries
   const dlvs = snap.deliveries || [];
   const renderDlvCard = (d, showDispatchBtn) => {
-    const cls = d.status === "PAID_CONFIRMED" || d.status === "DISPATCHED" ? "paid" : d.status === "INBOUND_RESERVED" ? "inbound" : "";
+    const cls =
+      d.status === "PAID_CONFIRMED" || d.status === "DISPATCHED"
+        ? "paid"
+        : d.status === "INBOUND_RESERVED"
+        ? "inbound"
+        : "";
     const linesTxt = (d.lines || [])
       .map(
         (l) =>
@@ -383,21 +633,27 @@ function renderAll(snap) {
 
   document.getElementById("buyer-deliveries-list").innerHTML =
     dlvs.map((d) => renderDlvCard(d, false)).join("") ||
-    `<div style="color:var(--text-muted);font-size:0.8rem;">No scheduled deliveries yet. Run Step 1 &amp; Step 2 on the right to see live reservations without deducting physical On-Hand stock.</div>`;
+    `<div style="color:var(--text-muted);font-size:0.8rem;">No scheduled deliveries yet. Speak to Sofia via microphone or run Steps 1 &amp; 2 on the right!</div>`;
 
   document.getElementById("ops-deliveries-dock").innerHTML =
     dlvs.map((d) => renderDlvCard(d, true)).join("") ||
     `<div style="color:var(--text-muted);font-size:0.8rem;">No active deliveries queued at the loading dock yet.</div>`;
 
-  // 3. Render Buyer Chat Box
+  // 3. Render Buyer Chat Box with Sofia Journey-F Listen Buttons
   const emailVal = (document.getElementById("buyer-email").value || "").trim().toLowerCase();
   const activeContact = (snap.contacts || []).find((c) => c.email === emailVal);
   const chatBox = document.getElementById("chat-box");
   if (!activeContact) {
+    const welcome =
+      "Hi! I'm Sofia, your supply-chain and order specialist at Apex Industrial Supply. Click the green button above to talk to me live with your microphone, or type below — I check warehouse stock, soft-reserve deliveries without deducting physical inventory, inspect incoming factory supply lines when stock is short, and email your card confirmation link.";
+    const safeW = welcome.replace(/'/g, "\\'");
     chatBox.innerHTML = `
       <div class="msg AI_MARCUS">
-        <div class="msg-role">🤖 Marcus AI · Supply-Chain &amp; Order Desk</div>
-        Welcome to Apex Industrial Supply! Ask me for availability across multiple SKUs (e.g. 50 Cedar Fence Panels, 15 200A Breaker Panels, and 10 5-Ton Rooftop HVAC Units). I check live warehouse stock, soft-reserve deliveries without deducting physical inventory, inspect incoming factory supply lines (#SUP-8840) when stock is short, and email your corporate card confirmation link.
+        <div class="msg-role" style="display:flex;justify-content:space-between;align-items:center;">
+          <span>🤖 Sofia AI · Supply-Chain &amp; Voice Desk</span>
+          <button class="btn-xs" style="padding:0.08rem 0.45rem;font-size:0.68rem;" onclick="unlockBrowserAudio();playSofiaMp3('','${safeW}')">🔊 Listen</button>
+        </div>
+        ${welcome}
       </div>`;
   } else {
     const msgs = (snap.messages || []).filter((m) => m.contact_id === activeContact.id);
@@ -408,10 +664,13 @@ function renderAll(snap) {
             ? "👤 Contractor Buyer"
             : m.sender_role === "HUMAN_ADVISOR"
             ? "👔 Dispatch Manager (GHL Human)"
-            : "🤖 Marcus AI Desk";
+            : "🤖 Sofia AI Desk";
         return `
         <div class="msg ${m.sender_role}">
-          <div class="msg-role">${roleName} · ${m.channel}</div>
+          <div class="msg-role" style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
+            <span>${roleName} · ${m.channel}</span>
+            ${m.sender_role !== "BUYER" ? `<button class="btn-xs" style="padding:0.08rem 0.45rem;font-size:0.68rem;" onclick="speakMessageById('${m.id}')">🔊 Listen</button>` : ""}
+          </div>
           <div>${m.body}</div>
         </div>`;
       })
@@ -431,7 +690,7 @@ function renderAll(snap) {
     }
   }
 
-  // 4. Render Customer Email Inbox
+  // 4. Customer Email Inbox
   document.getElementById("emails-container").innerHTML =
     (snap.emails || [])
       .map(
@@ -444,9 +703,9 @@ function renderAll(snap) {
       </div>`
       )
       .join("") ||
-    `<div class="log-item">Inbox is empty. Schedule a delivery in Tab 1 to receive an instant HTML confirmation &amp; corporate card payment link.</div>`;
+    `<div class="log-item">Inbox is empty. Schedule a delivery by voice or chat in Tab 1 to receive an instant HTML confirmation &amp; corporate card payment link.</div>`;
 
-  // 5. Render GoHighLevel Kanban
+  // 5. GoHighLevel Kanban
   const stages = [
     "INQUIRY_STOCK_CHECK",
     "SOFT_RESERVED_DELIVERY",
@@ -484,7 +743,7 @@ function renderAll(snap) {
       .join("");
   });
 
-  // 6. Render Sync Events Inspector (SQLite WAL + GHL v2 + n8n Queue)
+  // 6. Sync Events Inspector
   document.getElementById("sync-logs").innerHTML =
     (snap.sync_events || [])
       .map(

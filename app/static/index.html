@@ -96,12 +96,12 @@
           </div>
         </div>
 
-        <!-- Right: Omnichannel Voice & Chat Order Concierge (Marcus AI) -->
+        <!-- Right: Omnichannel Bidirectional Voice & Chat Order Concierge (Sofia AI) -->
         <div class="panel">
           <h2>
-            <span>🤖 Marcus — 24/7 Omnichannel Order &amp; Supply-Chain Desk</span>
-            <div style="display:flex;gap:0.35rem;align-items:center;">
-              <button id="btn-tts-toggle" class="btn-xs approve" onclick="toggleAutoTts()">🔊 Voice TTS: OFF</button>
+            <span>🤖 Sofia — 24/7 Bidirectional Voice &amp; Supply-Chain Desk</span>
+            <div style="display:flex;gap:0.35rem;align-items:center;flex-wrap:wrap;">
+              <button id="btn-tts-toggle" class="btn-xs approve" onclick="toggleAutoTts()" title="Speak chat responses aloud with Sofia's Journey-F neural voice">🔊 Chat Voice: ON</button>
               <span id="ai-state-pill" class="pill live">🤖 AI Autonomous</span>
             </div>
           </h2>
@@ -114,17 +114,24 @@
           </div>
 
           <button id="voice-btn" class="btn-voice" onclick="toggleVoiceCall()">
-            🎙️ Start Live Browser Voice Call with Marcus (Zero Phone Exposed · CA § 632)
+            🎙️ Speak Live with Sofia Now (Bidirectional Mic · Zero Phone Exposed · CA § 632)
           </button>
 
           <div id="voice-drawer" class="voice-drawer hidden">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.4rem;">
-              <strong id="voice-status">🔴 Connecting WebSocket voice desk…</strong>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.45rem;">
+              <strong id="voice-status">🔴 Connecting live voice line with Sofia…</strong>
+              <div style="display:flex;gap:0.35rem;flex-wrap:wrap;">
+                <button id="btn-handsfree" class="btn-xs approve" onclick="toggleHandsFree()">🔁 Hands-Free: ON</button>
+                <button id="btn-record-audio" class="btn-xs approve" onclick="toggleAudioRecording()">🎤 Speak / Pause</button>
+              </div>
             </div>
-            <p id="voice-ca-notice" style="color:#7dd3fc;font-size:0.74rem;margin-bottom:0.4rem;"></p>
-            <div id="voice-log" style="max-height:110px;overflow-y:auto;font-size:0.76rem;margin-bottom:0.45rem;display:flex;flex-direction:column;gap:0.25rem;"></div>
+            <div style="height:6px;background:rgba(255,255,255,0.08);border-radius:999px;overflow:hidden;margin-bottom:0.45rem;">
+              <div id="mic-level-bar" style="height:100%;width:0%;background:#22c55e;transition:width 80ms linear;"></div>
+            </div>
+            <p id="voice-ca-notice" style="color:#86efac;font-size:0.75rem;margin-bottom:0.45rem;"></p>
+            <div id="voice-log" style="max-height:130px;overflow-y:auto;font-size:0.77rem;margin-bottom:0.45rem;display:flex;flex-direction:column;gap:0.25rem;"></div>
             <div style="display:flex;gap:0.4rem;">
-              <input id="voice-input" class="text-input" onkeydown="if(event.key==='Enter'){event.preventDefault();sendVoiceUtterance();}" placeholder="Speak/type on live voice call (e.g. Check stock on 50 cedar panels and 10 rooftop HVAC units)…" />
+              <input id="voice-input" class="text-input" onkeydown="if(event.key==='Enter'){event.preventDefault();sendVoiceUtterance();}" placeholder="Speak directly into your microphone — or type here on the call…" />
               <button class="btn-primary" onclick="sendVoiceUtterance()">Say</button>
             </div>
           </div>

@@ -2,9 +2,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
+
+# Force IPv4 (AF_INET) on outbound sockets where IPv6 lacks routing and stalls 10s+
+_orig_getaddrinfo = socket.getaddrinfo
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", None, ""}
+
+
+def _ipv4_first_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    if host not in _LOCAL_HOSTS:
+        if family == socket.AF_INET6:
+            raise socket.gaierror(socket.EAI_NONAME, "IPv6 disabled on outbound socket")
+        if family == 0:
+            family = socket.AF_INET
+    return _orig_getaddrinfo(host, port, family, type, proto, flags)
+
+
+socket.getaddrinfo = _ipv4_first_getaddrinfo
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,7 +31,11 @@ import httpx
 from pydantic import BaseModel
 
 from app.adapters.crm import DualWriteGHLOrchestrator
-from app.adapters.voice import synthesize_english_tts_b64
+from app.adapters.voice import (
+    VOICE_TOOLS_DECLARATIONS,
+    run_vertex_sofia_voice_turn,
+    synthesize_sofia_speech_mp3_b64,
+)
 from app.config import get_settings
 from app.db import (
     get_connection,
@@ -131,7 +152,7 @@ async def chat_order_endpoint(payload: OrderChatRequest) -> dict[str, Any]:
 
 @app.post("/api/v1/voice/tts")
 async def tts_endpoint(payload: TtsPayload) -> dict[str, str]:
-    b64 = await synthesize_english_tts_b64(payload.text)
+    b64 = await synthesize_sofia_speech_mp3_b64(payload.text)
     return {"audio_mp3_base64": b64}
 
 
@@ -452,19 +473,21 @@ async def reset_demo_endpoint(seed_ghl: bool = True) -> dict[str, Any]:
 
 @app.websocket("/api/v1/voice/ws")
 async def voice_websocket_endpoint(websocket: WebSocket) -> None:
+    import base64
+
     await websocket.accept()
-    session_id = f"ws-apex-{utc_now_iso()[-12:].replace(':', '')}"
+    session_id = f"ws-sofia-{utc_now_iso()[-12:].replace(':', '')}"
     buyer_name = websocket.query_params.get("buyer_name", "Juan Ignacio Morales")
     company_name = websocket.query_params.get("company_name", "Morales Commercial Build LLC")
     buyer_phone = websocket.query_params.get("buyer_phone", "+17755550190")
     buyer_email = websocket.query_params.get("buyer_email", "juan@reynoldscontracting-demo.com")
 
     greeting = (
-        f"{CA_TWO_PARTY_NOTICE_EN} Tell me which SKUs and quantities you need, "
-        "and I will check live warehouse stock and incoming supply lines."
+        f"{CA_TWO_PARTY_NOTICE_EN} Tell me which materials and quantities you need, "
+        "and I will check live warehouse stock and incoming supply lines right away."
     )
-    greeting_mp3 = await synthesize_english_tts_b64(greeting)
-    transcript_lines = [f"Marcus (t=0s CA §632): {greeting}"]
+    greeting_mp3 = await synthesize_sofia_speech_mp3_b64(greeting)
+    transcript_lines = [f"Sofia (t=0s CA §632): {greeting}"]
 
     await websocket.send_json(
         {
@@ -472,6 +495,7 @@ async def voice_websocket_endpoint(websocket: WebSocket) -> None:
             "session_id": session_id,
             "spoken_text": greeting,
             "audio_mp3_base64": greeting_mp3,
+            "tools": [t["name"] for t in VOICE_TOOLS_DECLARATIONS],
         }
     )
 
@@ -479,31 +503,55 @@ async def voice_websocket_endpoint(websocket: WebSocket) -> None:
         while True:
             msg = await websocket.receive_json()
             mtype = msg.get("type")
-            if mtype == "user_utterance":
+            if mtype == "user_audio":
+                b64_data = str(msg.get("audio_base64") or "")
+                mime_type = str(msg.get("mime_type") or "audio/webm")
+                raw_audio = base64.b64decode(b64_data) if b64_data else b""
+                vres = await run_vertex_sofia_voice_turn(
+                    buyer_name=buyer_name,
+                    company_name=company_name,
+                    buyer_phone=buyer_phone,
+                    buyer_email=buyer_email,
+                    audio_bytes=raw_audio,
+                    audio_mime_type=mime_type,
+                )
+                transcript_lines.append(f"Contractor (Mic): {vres['user_transcript']}")
+                if vres["spoken_text"]:
+                    transcript_lines.append(f"Sofia: {vres['spoken_text']}")
+                await websocket.send_json(
+                    {
+                        "type": "assistant_utterance",
+                        "user_transcript": vres["user_transcript"],
+                        "spoken_text": vres["spoken_text"],
+                        "audio_mp3_base64": vres["audio_mp3_base64"],
+                        "tool_calls": vres["tool_calls"],
+                        "bot_silenced": vres["bot_silenced"],
+                        "hitl_state": vres["hitl_state"],
+                    }
+                )
+            elif mtype == "user_utterance":
                 utt = str(msg.get("text") or "").strip()
                 if not utt:
                     continue
-                transcript_lines.append(f"Contractor: {utt}")
-                res = await handle_omnichannel_order_turn(
-                    full_name=buyer_name,
+                vres = await run_vertex_sofia_voice_turn(
+                    buyer_name=buyer_name,
                     company_name=company_name,
-                    phone=buyer_phone,
-                    email=buyer_email,
-                    message=utt,
-                    channel="VOICE_GEMINI_LIVE",
-                    include_audio=True,
+                    buyer_phone=buyer_phone,
+                    buyer_email=buyer_email,
+                    spoken_text=utt,
                 )
-                reply = (res.get("reply") or "").replace("**", "").replace("`", "")
-                if reply:
-                    transcript_lines.append(f"Marcus: {reply}")
+                transcript_lines.append(f"Contractor: {utt}")
+                if vres["spoken_text"]:
+                    transcript_lines.append(f"Sofia: {vres['spoken_text']}")
                 await websocket.send_json(
                     {
                         "type": "assistant_utterance",
                         "user_transcript": utt,
-                        "spoken_text": reply,
-                        "audio_mp3_base64": res.get("audio_mp3_base64", ""),
-                        "bot_silenced": res.get("bot_silenced", False),
-                        "hitl_state": res.get("hitl_state"),
+                        "spoken_text": vres["spoken_text"],
+                        "audio_mp3_base64": vres["audio_mp3_base64"],
+                        "tool_calls": vres["tool_calls"],
+                        "bot_silenced": vres["bot_silenced"],
+                        "hitl_state": vres["hitl_state"],
                     }
                 )
             elif mtype == "end_call":
@@ -513,7 +561,7 @@ async def voice_websocket_endpoint(websocket: WebSocket) -> None:
                     company_name=company_name,
                     phone=buyer_phone,
                     email=buyer_email,
-                    channel_origin="VOICE_GEMINI_LIVE",
+                    channel_origin="VOICE_SOFIA_LIVE",
                 )
                 with get_connection() as conn:
                     conn.execute(
@@ -528,7 +576,7 @@ async def voice_websocket_endpoint(websocket: WebSocket) -> None:
                             contact["id"],
                             session_id,
                             dur,
-                            f"Voice order desk session ({len(transcript_lines)} turns) synced to GoHighLevel API v2.",
+                            f"Sofia bidirectional voice order session ({len(transcript_lines)} turns) synced to GoHighLevel API v2.",
                             "\n".join(transcript_lines),
                             utc_now_iso(),
                         ),
@@ -537,7 +585,7 @@ async def voice_websocket_endpoint(websocket: WebSocket) -> None:
                 ghl = DualWriteGHLOrchestrator()
                 await ghl.sync(
                     contact["id"],
-                    note_body=f"🎙️ [VOICE CALL COMPLETED — {dur}s · CA § 632 ✅]\n" + "\n".join(transcript_lines)[:1800],
+                    note_body=f"🎙️ [SOFIA LIVE VOICE CALL — {dur}s · CA § 632 ✅]\n" + "\n".join(transcript_lines)[:1800],
                 )
                 broadcaster.emit("voice_call_completed", {"session_id": session_id})
                 await websocket.send_json({"type": "call_synced", "session_id": session_id})

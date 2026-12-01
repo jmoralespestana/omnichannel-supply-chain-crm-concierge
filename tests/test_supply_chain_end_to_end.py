@@ -202,7 +202,7 @@ async def test_live_ghl_v2_and_n8n_mock_transports_plus_hitl_and_ws(isolated_db:
             assert g["type"] == "ca_632_greeting"
             ws.send_json({"type": "user_utterance", "text": "Do you have 30 cedar fence panels?"})
             u = ws.receive_json()
-            assert "CEDAR-6FT" in u["spoken_text"]
+            assert "Cedar" in u["spoken_text"]
             ws.send_json({"type": "end_call", "duration_seconds": 25})
             done = ws.receive_json()
             assert done["type"] == "call_synced"

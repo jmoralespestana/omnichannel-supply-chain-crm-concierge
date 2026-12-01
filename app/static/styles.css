@@ -250,24 +250,24 @@ body {
 .btn-voice {
   width: 100%;
   margin-bottom: 0.7rem;
-  background: linear-gradient(90deg, #0284c7, #2563eb);
+  background: linear-gradient(90deg, #15803d, #16a34a);
   color: #fff;
   border: none;
   border-radius: 9px;
-  padding: 0.62rem 1rem;
+  padding: 0.68rem 1rem;
   font-weight: 700;
-  font-size: 0.84rem;
+  font-size: 0.86rem;
   cursor: pointer;
 }
 .btn-voice.active-call { background: linear-gradient(90deg, #b91c1c, #dc2626); }
 
 .voice-drawer {
-  background: #101d29;
-  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: #132019;
+  border: 1px solid rgba(34, 197, 94, 0.45);
   border-radius: 10px;
-  padding: 0.8rem;
+  padding: 0.85rem;
   margin-bottom: 0.75rem;
-  font-size: 0.8rem;
+  font-size: 0.81rem;
 }
 
 .story-pills {

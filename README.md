@@ -10,7 +10,7 @@ Production-grade full-stack reference system (**Apex Industrial Supply**) connec
 flowchart LR
     subgraph Intake["Omnichannel Buyer & Voice Channels"]
         CHAT["Web / SMS / Email Order Desk"]
-        VOICE["Live Browser Voice WS\n(CA § 632 Disclosure + Neural TTS)"]
+        VOICE["Sofia Bidirectional Voice WS\n(Hands-Free Mic VAD + Journey-F Neural TTS + CA § 632)"]
     end
 
     subgraph ERP["FastAPI 4-Bucket ERP & Checkout Core (:8095)"]
